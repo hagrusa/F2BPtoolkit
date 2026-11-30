@@ -224,7 +224,7 @@ results.times              # (N,)     seconds
 results.position           # (N, 3)   m, in primary body frame
 results.velocity           # (N, 3)   m/s
 results.omega_primary      # (N, 3)   rad/s, in primary body frame
-results.omega_secondary    # (N, 3)   rad/s, in secondary body frame
+results.omega_secondary    # (N, 3)   rad/s, in primary body frame (A)
 results.A_to_N             # (N,3,3)  rotation matrices A→N
 results.B_to_A             # (N,3,3)  rotation matrices B→A
 results.separation         # (N,)     m, scalar |r|

@@ -26,7 +26,8 @@ class SimulationResults:
     omega_primary : ndarray, shape (N, 3)
         Primary angular velocity in primary body frame (A), rad/s.
     omega_secondary : ndarray, shape (N, 3)
-        Secondary angular velocity in secondary body frame (B), rad/s.
+        Secondary angular velocity in the *primary* body frame (A), rad/s (the C++
+        state's convention; ``B_to_A.T @ omega_secondary`` gives it in B).
     A_to_N : ndarray, shape (N, 3, 3)
         Rotation matrices A→N at each output time (columns = primary body-frame
         axes expressed in the inertial frame).  The Hou ODE integrates
@@ -287,7 +288,7 @@ class SimulationResults:
             L_c = A_to_N @ (self._IA * wc_A)
 
             # Secondary spin angular momentum.
-            # omega_s in state is in A frame (despite docstring).
+            # omega_s in state is in the A frame.
             # Convert A→B via B_to_A.T, then to N via A_to_N @ B_to_A (B→A→N).
             ws_A = self._omega_s[i]
             ws_B = B_to_A.T @ ws_A            # A_to_B = B_to_A.T; A→B applied to ωs_A
@@ -325,7 +326,9 @@ class SimulationResults:
         """Secondary rotational kinetic energy in J, shape (N,)."""
         if self._IB is None:
             return None
-        return 0.5 * np.sum(self._IB * self._omega_s**2, axis=1)
+        # omega_s is in the A frame; the principal moments are in B
+        ws_B = np.einsum("nji,nj->ni", self._B_to_A, self._omega_s)
+        return 0.5 * np.sum(self._IB * ws_B**2, axis=1)
 
     # ── perturber accessors ───────────────────────────────────────────────────
 

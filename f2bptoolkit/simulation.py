@@ -137,7 +137,8 @@ class Simulation:
         omega_primary : array-like, shape (3,)
             Primary angular velocity in the A frame, in rad/s.
         omega_secondary : array-like, shape (3,)
-            Secondary angular velocity in the secondary body frame (B), in rad/s.
+            Secondary angular velocity in the *primary* body frame (A), in rad/s
+            (the C++ state convention, as in the README).
         A_to_N : array-like, shape (3,3), optional
             Rotation matrix A→N (v_N = A_to_N @ v_A).  Default: identity.
         B_to_A : array-like, shape (3,3), optional

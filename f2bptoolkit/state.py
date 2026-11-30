@@ -15,7 +15,7 @@ class InitialState:
       r       : relative position of secondary in primary body frame (A), km
       v       : relative velocity in A frame, km/s
       omega_c : primary angular velocity in A frame, rad/s
-      omega_s : secondary angular velocity in secondary body frame (B), rad/s
+      omega_s : secondary angular velocity in primary body frame (A), rad/s
       A_to_N  : rotation matrix A→N  (Cc in Hou notation), row-major (9 elements)
       B_to_A  : rotation matrix B→A  (C  in Hou notation), row-major (9 elements)
 
@@ -66,7 +66,7 @@ class InitialState:
 
     @property
     def omega_secondary(self) -> Optional[np.ndarray]:
-        """Secondary angular velocity in secondary body frame (B), rad/s."""
+        """Secondary angular velocity in primary body frame (A), rad/s."""
         return self._omega_secondary
 
     @omega_secondary.setter
