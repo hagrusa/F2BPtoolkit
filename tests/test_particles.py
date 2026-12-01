@@ -1,0 +1,497 @@
+"""Tests of the test-particle feature: polyhedron gravity, mesh intersection, Hermite
+tables, the particle force model and integrator, fates, and the binary tabulation."""
+
+import numpy as np
+import pytest
+
+core = pytest.importorskip("f2bptoolkit._core")
+if not hasattr(core, "Polyhedron"):
+    pytest.skip("C++ extension built without test particles", allow_module_level=True)
+
+from f2bptoolkit import particles as tp
+from f2bptoolkit import mesh as fmesh
+
+pytestmark = pytest.mark.integration
+
+
+# ── meshes ────────────────────────────────────────────────────────────────────
+
+def icosphere(subdiv=3, radius=1.0, axes=(1.0, 1.0, 1.0)):
+    t = (1 + 5 ** 0.5) / 2
+    V = [(-1, t, 0), (1, t, 0), (-1, -t, 0), (1, -t, 0), (0, -1, t), (0, 1, t), (0, -1, -t), (0, 1, -t),
+         (t, 0, -1), (t, 0, 1), (-t, 0, -1), (-t, 0, 1)]
+    F = [(0, 11, 5), (0, 5, 1), (0, 1, 7), (0, 7, 10), (0, 10, 11), (1, 5, 9), (5, 11, 4), (11, 10, 2),
+         (10, 7, 6), (7, 1, 8), (3, 9, 4), (3, 4, 2), (3, 2, 6), (3, 6, 8), (3, 8, 9), (4, 9, 5), (2, 4, 11),
+         (6, 2, 10), (8, 6, 7), (9, 8, 1)]
+    V = [np.array(v, float) / np.linalg.norm(v) for v in V]
+    for _ in range(subdiv):
+        cache, F2 = {}, []
+
+        def mid(i, j):
+            k = (min(i, j), max(i, j))
+            if k not in cache:
+                m = V[i] + V[j]
+                V.append(m / np.linalg.norm(m))
+                cache[k] = len(V) - 1
+            return cache[k]
+        for a, b, c in F:
+            ab, bc, ca = mid(a, b), mid(b, c), mid(c, a)
+            F2 += [(a, ab, ca), (b, bc, ab), (c, ca, bc), (ab, bc, ca)]
+        F = F2
+    V = np.array(V) * radius * np.asarray(axes)
+    return V, np.array(F)
+
+
+def cube(side=1.0):
+    h = side / 2
+    V = np.array([[x, y, z] for x in (-h, h) for y in (-h, h) for z in (-h, h)])
+    # vertex index = 4*ix + 2*iy + iz
+    F = np.array([[0, 1, 3], [0, 3, 2],        # x = -h  (normal -x)
+                  [4, 6, 7], [4, 7, 5],        # x = +h
+                  [0, 4, 5], [0, 5, 1],        # y = -h
+                  [2, 3, 7], [2, 7, 6],        # y = +h
+                  [0, 2, 6], [0, 6, 4],        # z = -h
+                  [1, 5, 7], [1, 7, 3]])       # z = +h
+    return V, F
+
+
+# ── polyhedron gravity ────────────────────────────────────────────────────────
+
+def test_mesh_checks_and_mass_properties():
+    V, F = cube(2.0)
+    assert fmesh.check_closed(F)[0]
+    vol, com, I = fmesh.mass_properties(V, F)
+    assert vol == pytest.approx(8.0)
+    assert np.allclose(com, 0)
+    assert np.allclose(I, np.eye(3) * 8 * (4 + 4) / 12)       # M (a^2+b^2)/12
+    P = core.Polyhedron(V, F, 1.0)
+    assert P.volume == pytest.approx(8.0) and P.n_edges == 18
+    with pytest.raises(ValueError):
+        core.Polyhedron(V, F[:, ::-1].copy(), 1.0)                  # inward normals
+    with pytest.raises(ValueError):
+        core.Polyhedron(V, F[:-1], 1.0)                             # open mesh
+    Vb = V.copy(); Vb[:] += [0.3, -0.2, 0.1]
+    sh, Q, w = fmesh.principal_frame(Vb, F)
+    assert np.allclose(sh, [0.3, -0.2, 0.1])
+
+
+def test_gravity_is_gradient_of_potential_and_laplacian():
+    V, F = icosphere(2, 1.0, (1.0, 0.8, 0.6))
+    P = core.Polyhedron(V, F, 2.0)
+    rng = np.random.default_rng(1)
+    pts = np.concatenate([rng.normal(size=(20, 3)) * 2.0, rng.normal(size=(10, 3)) * 0.2])
+    U, A, W = P.field(pts)
+    h = 1e-5
+    for k in range(3):
+        d = np.zeros(3); d[k] = h
+        Up, _, _ = P.field(pts + d)
+        Um, _, _ = P.field(pts - d)
+        g = (Up - Um) / (2 * h)
+        assert np.allclose(g, A[:, k], rtol=1e-6, atol=1e-9 * np.abs(A).max())
+    inside = W > 2 * np.pi
+    assert np.allclose(W[inside], 4 * np.pi) and np.allclose(W[~inside], 0, atol=1e-9)
+    # Laplacian: -4 pi G sigma inside, 0 outside
+    lap = np.zeros(len(pts))
+    for k in range(3):
+        d = np.zeros(3); d[k] = h
+        lap += (P.field(pts + d)[1][:, k] - P.field(pts - d)[1][:, k]) / (2 * h)
+    Gs = 2.0 / P.volume
+    assert np.allclose(lap[inside], -4 * np.pi * Gs, rtol=1e-5)
+    assert np.allclose(lap[~inside], 0, atol=1e-6 * Gs)
+
+
+def test_point_mass_far_field_and_sphere_interior():
+    V, F = icosphere(4, 1.0)
+    P = core.Polyhedron(V, F, 1.0)
+    rng = np.random.default_rng(2)
+    u = rng.normal(size=(50, 3)); u /= np.linalg.norm(u, axis=1)[:, None]
+    for r, tol in [(3.0, 1e-4), (10.0, 1e-6), (100.0, 1e-9)]:
+        U, A, _ = P.field(r * u)
+        assert np.allclose(np.linalg.norm(A, axis=1), 1 / r ** 2, rtol=tol)
+        assert np.allclose(np.einsum("ij,ij->i", A, u), -1 / r ** 2, rtol=tol)
+        assert np.allclose(U, 1 / r, rtol=tol)
+    # interior of a (near) sphere: a = -(4 pi/3) G sigma r
+    U, A, _ = P.field(0.3 * u)
+    assert np.allclose(A, -(4 * np.pi / 3) / P.volume * 0.3 * u, rtol=2e-3, atol=1e-3 / P.volume)
+    # a cube has no quadrupole: its far field is a point mass to (a/r)^4
+    Vc, Fc = cube(1.0)
+    C = core.Polyhedron(Vc, Fc, 1.0)
+    U, A, _ = C.field(20.0 * u)
+    assert np.allclose(np.linalg.norm(A, axis=1), 1 / 400.0, rtol=1e-5)
+
+
+def test_segment_and_ray_hits():
+    V, F = cube(2.0)
+    P = core.Polyhedron(V, F, 1.0)
+    p0 = np.array([[3.0, 0.2, 0.1], [3.0, 3.0, 0.0], [0.0, 0.0, 0.0], [-3, 0.99, -0.99]])
+    p1 = np.array([[0.0, 0.2, 0.1], [3.0, -3.0, 0.0], [0.0, 0.0, 5.0], [3, 0.99, -0.99]])
+    s, hit = P.segment_hit(p0, p1)
+    assert s[0] == pytest.approx(2 / 3) and np.allclose(hit[0], [1, 0.2, 0.1])
+    assert np.isnan(s[1])
+    assert s[2] == pytest.approx(0.2) and np.allclose(hit[2], [0, 0, 1])   # from inside, exits
+    assert s[3] == pytest.approx(1 / 3) and np.allclose(hit[3], [-1, 0.99, -0.99])
+    rays = P.ray_hit(np.array([[3.0, 0, 0], [3.0, 0, 0], [3.0, 1.5, 0]]),
+                     np.array([[-1.0, 0, 0], [1.0, 0, 0], [-1.0, 0, 0]]))
+    assert list(rays) == [True, False, False]
+
+
+# ── tables ────────────────────────────────────────────────────────────────────
+
+def test_hermite_table_orbit_and_rotation():
+    n, w, a = 1e-4, 7.7e-4, 1.2
+    t = np.arange(0, 86400.0 + 1, 60.0)
+    pos = a * np.stack([np.cos(n * t), np.sin(n * t), 0 * t], 1)
+    vel = a * n * np.stack([-np.sin(n * t), np.cos(n * t), 0 * t], 1)
+    q = np.stack([np.cos(w * t / 2), 0 * t, 0 * t, np.sin(w * t / 2)], 1)
+    W = np.tile([0, 0, w], (len(t), 1))
+    T = core.HermiteTable(t, pos, vel, q, W)
+    ts = np.linspace(10, 86000, 997)
+    P, Vv, R = T.eval(ts)
+    assert np.abs(P - a * np.stack([np.cos(n * ts), np.sin(n * ts), 0 * ts], 1)).max() < 1e-9
+    ang = np.arctan2(R[:, 1, 0], R[:, 0, 0])
+    assert np.abs(np.angle(np.exp(1j * (ang - w * ts)))).max() < 1e-8
+    # R(q) round trip
+    Rs = tp.R_from_quat(tp.quat_from_R(R))
+    assert np.allclose(Rs, R, atol=1e-12)
+
+
+# ── particles in a single uniformly rotating body ─────────────────────────────
+
+MODES = ["exact", "hybrid"]
+_EXT = {}
+
+
+def gravity_mode(fm, P, mode, body=0):
+    """Apply the particles' default far-field expansion (mode 'hybrid') or keep the exact polyhedron."""
+    if mode == "hybrid":
+        key = id(P)
+        if key not in _EXT:
+            _EXT[key] = (P,) + tp.exterior_auto(P, tol=1e-8, degrees=(10, 15, 20, 25, 30, 35, 40))
+        _, sh, r_in, r_out, rep = _EXT[key]
+        fm.set_exterior(body, sh, r_in, r_out)
+    return fm
+
+
+def rotating_body(GM=3.5e-8, w=7.7e-4, axes=(0.45, 0.4, 0.3), span=3 * 86400.0, subdiv=3, mode="exact"):
+    V, F = icosphere(subdiv, 1.0, axes)
+    V = V - fmesh.mass_properties(V, F)[1]
+    P = core.Polyhedron(V, F, GM)
+    t = np.arange(0, span + 1, 60.0)
+    q = np.stack([np.cos(w * t / 2), 0 * t, 0 * t, np.sin(w * t / 2)], 1)
+    T = core.HermiteTable(t, np.zeros((len(t), 3)), np.zeros((len(t), 3)), q, np.tile([0, 0, w], (len(t), 1)))
+    cfg = tp.force_config(secondary=False, sun_tide=False, srp=False)
+    return P, T, gravity_mode(core.ForceModel(P, None, T, None, None, cfg), P, mode)
+
+
+def jacobi(P, w, t, y):
+    th = w * t
+    c, s = np.cos(th), np.sin(th)
+    rb = np.stack([c * y[:, 0] + s * y[:, 1], -s * y[:, 0] + c * y[:, 1], y[:, 2]], 1)
+    U = P.field(rb)[0]
+    v2 = np.sum(y[:, 3:] ** 2, 1)
+    hz = y[:, 0] * y[:, 4] - y[:, 1] * y[:, 3]
+    return 0.5 * v2 - w * hz - U
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_jacobi_constant_rotating_body(mode):
+    w = 7.7e-4
+    P, T, fm = rotating_body(w=w, mode=mode)
+    r0, i = 1.2, np.radians(30)
+    vc = np.sqrt(P.GM / r0)
+    y0 = np.array([[r0, 0, 0, 0, vc * np.cos(i), vc * np.sin(i)],
+                   [0, -2.0, 0.3, 0.8 * np.sqrt(P.GM / 2.0), 0, 0.1 * vc]])
+    cfg = tp.integ_config(r_escape=1e3)
+    d = core.integrate_particles(fm, np.zeros(2), y0, np.full(2, 2 * 86400.0), np.zeros(2), cfg)
+    for k in range(2):
+        sl = slice(d["offsets"][k], d["offsets"][k + 1])
+        J = jacobi(P, w, d["et"][sl], d["state"][sl])
+        assert d["fate"][k] == 0
+        assert np.abs(J / J[0] - 1).max() < 1e-10, np.abs(J / J[0] - 1).max()
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_hermite_rule_of_samples(mode):
+    """The samples interpolate (cubic Hermite with velocities) to < 1 cm."""
+    P, T, fm = rotating_body(mode=mode)
+    y0 = np.array([[0.6, 0, 0.1, 0, np.sqrt(P.GM / 0.6) * 1.05, 0]])
+    tend = 86400.0
+    cfg = tp.integ_config(r_escape=1e3)
+    d = core.integrate_particles(fm, np.zeros(1), y0, np.full(1, tend), np.zeros(1), cfg)
+    t, y = d["et"], d["state"]
+    # truth at the mid-points: an independent integration with a far tighter Hermite rule
+    tight = core.integrate_particles(fm, np.zeros(1), y0, np.full(1, tend), np.zeros(1),
+                                     tp.integ_config(r_escape=1e3, herm_tol=1e-10, rtol=1e-13))
+    tt, yt = tight["et"], tight["state"]
+    tm = 0.5 * (t[1:] + t[:-1])
+    from scipy.interpolate import CubicHermiteSpline
+    ref = CubicHermiteSpline(tt, yt[:, :3], yt[:, 3:])(tm)
+    got = CubicHermiteSpline(t, y[:, :3], y[:, 3:])(tm)
+    assert len(tt) > 5 * len(t)
+    assert np.abs(got - ref).max() < 1e-5, np.abs(got - ref).max()
+
+
+# ── fates ─────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("mode", MODES)
+def test_radial_infall_impact_time_and_site(mode):
+    GM, R = 3.5e-8, 0.4
+    V, F = icosphere(4, R)
+    P = core.Polyhedron(V, F, GM)
+    t = np.array([0.0, 4e5])
+    T = core.HermiteTable(t, np.zeros((2, 3)), np.zeros((2, 3)), np.array([[1.0, 0, 0, 0]] * 2), np.zeros((2, 3)))
+    fm = gravity_mode(core.ForceModel(P, None, T, None, None, tp.force_config(secondary=False, sun_tide=False, srp=False)), P, mode)
+    r0 = 2.0
+    u = np.array([0.3, -0.4, 0.866]); u /= np.linalg.norm(u)
+    d = core.integrate_particles(fm, np.zeros(1), np.r_[r0 * u, 0, 0, 0][None], np.array([3e5]), np.zeros(1),
+                                 tp.integ_config())
+    assert d["fate"][0] == 1
+    site = d["fate_site"][0]
+    assert np.linalg.norm(site) == pytest.approx(R, rel=2e-3)          # on the icosphere's surface
+    assert np.allclose(site / np.linalg.norm(site), u, atol=1e-6)
+    # radial Kepler infall from rest at r0 to r: t = sqrt(r0^3/2GM) (sqrt(x(1-x)) + acos(sqrt(x))), x = r/r0
+    r = np.linalg.norm(site)
+    x = r / r0
+    tff = np.sqrt(r0 ** 3 / (2 * GM)) * (np.sqrt(x * (1 - x)) + np.arccos(np.sqrt(x)))
+    assert d["fate_et"][0] == pytest.approx(tff, rel=1e-4)
+    assert d["et"][d["offsets"][1] - 1] == d["fate_et"][0]
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_fast_flyby_through_body_between_steps_and_escape(mode):
+    """A nearly free particle crossing a rotating body within one step is caught by the sweep;
+    one missing it escapes at r_escape."""
+    P, T, fm = rotating_body(GM=1e-16, mode=mode)
+    y0 = np.array([[-30.0, 0.05, 0.0, 0.05, 0, 0], [-30.0, 3.0, 0.0, 0.05, 0, 0]])
+    cfg = tp.integ_config(r_escape=40.0, hmax=1800.0)
+    d = core.integrate_particles(fm, np.zeros(2), y0, np.full(2, 2.5 * 86400), np.zeros(2), cfg)
+    assert list(d["fate"]) == [1, 3]
+    n_samples = np.diff(d["offsets"])
+    assert n_samples[0] < 20                              # big steps: the hit came from the sweep
+    # impact time: the ray enters the rotating ellipsoid somewhere |x| < 0.45
+    assert 29.5 / 0.05 < d["fate_et"][0] < 30.5 / 0.05
+    assert d["fate_et"][1] == pytest.approx((30 + np.sqrt(40 ** 2 - 9)) / 0.05, rel=1e-6)
+
+
+# ── Sun: tide, SRP, eclipses ──────────────────────────────────────────────────
+
+def test_sun_tide_srp_and_eclipse():
+    P, T, _ = rotating_body(GM=1e-30, w=0.0)
+    au = 149597870.7
+    rs = np.array([1.1 * au, 0, 0])
+    S = core.HermiteTable(np.array([0.0, 3e5]), np.tile(rs, (2, 1)), np.zeros((2, 3)))
+    cfg = tp.force_config(secondary=False)
+    fm = core.ForceModel(P, None, T, None, S, cfg)
+    pts = np.array([[-2.0, 0, 0], [2.0, 0, 0], [0, 2.0, 0], [-2.0, 0.6, 0], [-0.4, 0.0, 0.2]])
+    cram = 0.01
+    a, oa, ob, sh = fm.accel(np.zeros(len(pts)), pts, np.full(len(pts), cram))
+    assert list(sh) == [1, 0, 0, 0, 1]
+    tide = tp.GM_SUN * ((rs - pts) / np.linalg.norm(rs - pts, axis=1)[:, None] ** 3 - rs / np.linalg.norm(rs) ** 3)
+    srp = cram * 4.5398e-6 / 1.1 ** 2 * 1e-3
+    d = pts - rs
+    u = d / np.linalg.norm(d, axis=1)[:, None]
+    expect = tide + np.where(sh[:, None] == 0, srp * u, 0)
+    assert np.allclose(a, expect, rtol=1e-6, atol=1e-6 * srp)
+    # tide is ~ GM_sun r / d^3 (x2 along the Sun line)
+    assert np.linalg.norm(tide[1]) == pytest.approx(2 * tp.GM_SUN * 2 / (1.1 * au) ** 3, rel=1e-6)
+
+
+# ── the binary, tabulated ─────────────────────────────────────────────────────
+
+def _small_binary_sim(order=2):
+    import f2bptoolkit as f2bp
+    import tempfile, os
+    tmp = tempfile.mkdtemp()
+    paths = []
+    for name, ax in [("A", (400.0, 380.0, 340.0)), ("B", (90.0, 70.0, 60.0))]:
+        V, F = icosphere(2, 1.0, ax)                  # metres
+        V = (V - fmesh.mass_properties(V, F)[1])
+        vp, fp = os.path.join(tmp, f"{name}_v.csv"), os.path.join(tmp, f"{name}_f.csv")
+        np.savetxt(vp, np.c_[np.arange(1, len(V) + 1), V], delimiter=",", fmt="%.12g")
+        np.savetxt(fp, F + 1, delimiter=",", fmt="%d")
+        paths.append((vp, fp))
+    sim = f2bp.Simulation()
+    sim.gravity_order = order
+    A = f2bp.Body("A"); A.shape = f2bp.PolyhedronShape(*paths[0]); A.density = 2400.0; A.inertia_order = order
+    B = f2bp.Body("B"); B.shape = f2bp.PolyhedronShape(*paths[1]); B.density = 2400.0; B.inertia_order = order
+    sim.add(A); sim.add(B)
+    r = 1190.0
+    GM = 6.674e-11 * 2400 * (4 / 3 * np.pi) * (400 * 380 * 340 + 90 * 70 * 60)
+    n = np.sqrt(GM / r ** 3)
+    Rx = np.array([[1, 0, 0], [0, np.cos(0.3), -np.sin(0.3)], [0, np.sin(0.3), np.cos(0.3)]])
+    Rb = np.array([[np.cos(0.2), -np.sin(0.2), 0], [np.sin(0.2), np.cos(0.2), 0], [0, 0, 1]])
+    sim.set_state(position=[r, 0, 0], velocity=[0, n * r * 1.01, 0], omega_primary=[0, 0, 7.7e-4],
+                  omega_secondary=[0.1 * n, 0, n], A_to_N=Rx, B_to_A=Rb)
+    return sim
+
+
+def small_binary(order=2, t_final=4 * 3600.0, out_dt=60.0, tol=1e-12):
+    import f2bptoolkit as f2bp
+    sim = _small_binary_sim(order)
+    res = sim.integrate(t_final=t_final, integrator=f2bp.RK87(tol=tol, out_dt=out_dt))
+    return sim, res
+
+
+def test_binary_exact_grid_conservation_and_frames():
+    sim, res = small_binary()
+    assert np.allclose(np.diff(res.times), 60.0, atol=1e-9)
+    t, dE = sim.analysis.energy_conservation()
+    t, dH = sim.analysis.angular_momentum_conservation()
+    assert np.abs(dE).max() < 1e-9 and np.abs(dH).max() < 1e-9
+    bt = tp.BinaryTrajectory.from_results(res)
+    # barycentre at rest at the origin
+    M = np.array([1 - bt.nu, bt.nu])
+    bc = M[0] * bt.primary_pos + M[1] * bt.secondary_pos
+    assert np.abs(bc).max() < 1e-12
+    # velocities are the time derivatives of the positions
+    dp = np.gradient(bt.secondary_pos, bt.et, axis=0)
+    assert np.abs(dp[2:-2] - bt.secondary_vel[2:-2]).max() < 1e-4 * np.abs(bt.secondary_vel).max()
+    # body-frame angular velocities agree with R^T dR/dt (both bodies)
+    for R, w in [(bt.primary_R, bt.primary_w), (bt.secondary_R, bt.secondary_w)]:
+        dR = (R[2:] - R[:-2]) / (2 * 60.0)
+        Om = np.einsum("nji,njk->nik", R[1:-1], dR)
+        wn = np.stack([Om[:, 2, 1], Om[:, 0, 2], Om[:, 1, 0]], 1)
+        assert np.abs(wn - w[1:-1]).max() < 1e-3 * np.abs(w).max()
+
+
+# ── backward integration and spans ────────────────────────────────────────────
+
+@pytest.mark.parametrize("mode", MODES)
+def test_backward_integration_retraces_forward(mode):
+    P, T, fm = rotating_body(mode=mode)
+    y0 = np.array([[1.1, 0.2, 0.1, -0.01e-3, np.sqrt(P.GM / 1.1), 0.02e-3]])
+    cfg = tp.integ_config(r_escape=1e3)
+    f = core.integrate_particles(fm, np.zeros(1), y0, np.array([86400.0]), np.zeros(1), cfg)
+    yend = f["state"][-1][None]
+    b = core.integrate_particles(fm, np.array([86400.0]), yend, np.zeros(1), np.zeros(1), cfg)
+    assert b["fate"][0] == 0 and np.all(np.diff(b["et"]) < 0) and b["et"][-1] == 0.0
+    assert np.abs(b["state"][-1, :3] - y0[0, :3]).max() < 1e-8          # 1e-5 m after a day each way
+    assert np.abs(b["state"][-1, 3:] - y0[0, 3:]).max() < 1e-12
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_span_launch_and_impact_symmetric(mode):
+    """At rest at 2 km above a sphere at t=0: going back it was launched from the surface at -t_ff,
+    going forward it lands at +t_ff, at the same site; the samples are one increasing series."""
+    GM, R = 3.5e-8, 0.4
+    V, F = icosphere(4, R)
+    P = core.Polyhedron(V, F, GM)
+    t = np.array([-4e5, 4e5])
+    T = core.HermiteTable(t, np.zeros((2, 3)), np.zeros((2, 3)), np.array([[1.0, 0, 0, 0]] * 2), np.zeros((2, 3)))
+    fm = gravity_mode(core.ForceModel(P, None, T, None, None, tp.force_config(secondary=False, sun_tide=False, srp=False)), P, mode)
+    u = np.array([-0.6, 0.0, 0.8])
+    y0 = np.r_[2.0 * u, 0, 0, 0][None]
+    d = core.integrate_particles_span(fm, np.zeros(1), y0, np.array([-3e5]), np.array([3e5]), np.zeros(1), tp.integ_config())
+    assert d["origin"][0] == 1 and d["fate"][0] == 1
+    assert d["origin_et"][0] == pytest.approx(-d["fate_et"][0], rel=1e-7)
+    assert np.allclose(d["origin_site"][0], d["fate_site"][0], atol=1e-9)
+    et = d["et"][d["offsets"][0]:d["offsets"][1]]
+    assert np.all(np.diff(et) > 0) and et[0] == d["origin_et"][0] and et[-1] == d["fate_et"][0]
+    assert np.any(et == 0.0)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_span_alive_and_inbound_through_python_api(mode):
+    """Via ParticleField on a tiny binary: one particle alive over the span both ways, one fast
+    one that came from beyond r_escape (backward) and leaves again (forward)."""
+    sim, res = small_binary(order=2, t_final=6 * 3600.0)
+    bt = tp.BinaryTrajectory.from_results(res, et0=1000.0)
+    Vs = []
+    for ax in [(0.4, 0.38, 0.34), (0.09, 0.07, 0.06)]:
+        V, F = icosphere(2, 1.0, ax)
+        Vs.append(core.Polyhedron(V, F, 1.0e-9))
+    field = tp.ParticleField(bt, Vs[0], Vs[1], None, tp.force_config(sun_tide=False, srp=False), gravity=mode)
+    if mode == "hybrid":
+        assert set(field.exterior) == {0, 1}
+    y0 = np.array([[3.0, 0, 0, 0, np.sqrt(2.3e-8 / 3.0), 0], [0, 5.0, 0, 0, 0, 0.004]])
+    et_mid = 1000.0 + 3 * 3600.0
+    d = field.integrate_span(np.full(2, et_mid), y0, 1000.0, 1000.0 + 6 * 3600.0, 0.0,
+                             tp.integ_config(r_escape=20.0))
+    assert list(d["origin"]) == ["start", "inbound"] and list(d["fate"]) == ["alive", "escape"]
+    for k in range(2):
+        et = d["et"][d["offsets"][k]:d["offsets"][k + 1]]
+        assert np.all(np.diff(et) > 0)
+    k0 = slice(d["offsets"][0], d["offsets"][1])
+    assert d["et"][k0][0] == 1000.0 and d["et"][k0][-1] == 1000.0 + 6 * 3600.0
+    assert np.isnan(d["origin_site"]).all()
+    # the inbound one crossed r_escape about 15 km / 4 m/s before et_mid
+    assert d["origin_et"][1] == pytest.approx(et_mid - np.sqrt(20 ** 2 - 25) / 0.004, rel=1e-3)
+
+
+# ── exterior expansion ────────────────────────────────────────────────────────
+
+def test_exterior_expansion_matches_polyhedron_and_is_a_gradient():
+    V, F = icosphere(3, 1.0, (0.45, 0.38, 0.32))
+    V = V - fmesh.mass_properties(V, F)[1] + [0.01, -0.02, 0.005]   # off-centre: odd degrees too
+    P = core.Polyhedron(V, F, 3.5e-8)
+    sh, rep = tp.fit_exterior(P, 0.6, 30, check_radii=[0.8, 1.2, 5.0])
+    assert rep["r=0.6"]["acc_rel_max"] < 1e-6 and rep["r=1.2"]["acc_rel_max"] < 1e-9, rep
+    # acceleration = gradient of the expansion's potential
+    rng = np.random.default_rng(3)
+    pts = rng.normal(size=(10, 3)); pts *= 1.5 / np.linalg.norm(pts, axis=1)[:, None]
+    _, A = sh.field(pts)
+    h = 1e-6
+    for k in range(3):
+        d = np.zeros(3); d[k] = h
+        g = (sh.field(pts + d)[0] - sh.field(pts - d)[0]) / (2 * h)
+        assert np.allclose(g, A[:, k], rtol=1e-6, atol=1e-8 * np.abs(A).max())
+    # in the force model: same field outside r_switch, exact polyhedron inside
+    t = np.array([0.0, 1e5])
+    T = core.HermiteTable(t, np.zeros((2, 3)), np.zeros((2, 3)), np.array([[1.0, 0, 0, 0]] * 2), np.zeros((2, 3)))
+    fm = core.ForceModel(P, None, T, None, None, tp.force_config(secondary=False, sun_tide=False, srp=False))
+    fm.set_exterior(0, sh, 0.6, 0.63)
+    q = np.array([[0.59, 0, 0], [0.615, 0, 0], [0.64, 0, 0], [0, 0, 3.0]])
+    a, oa, _, _ = fm.accel(np.zeros(4), q, np.zeros(4))
+    assert np.allclose(a[0], P.field(q[:1])[1][0], rtol=1e-14)            # inside: exact
+    assert np.allclose(a[1:], P.field(q[1:])[1], rtol=1e-6)               # blend and outside
+    assert np.allclose(a[2:], sh.field(q[2:])[1], rtol=1e-14)             # outside: the expansion
+    # continuity across the blend shell: no jump larger than the fit error
+    rr = np.linspace(0.595, 0.635, 401)
+    qq = np.c_[rr, 0.1 * rr, 0.2 * rr] / np.sqrt(1.05)
+    aa = fm.accel(np.zeros(len(rr)), qq, np.zeros(len(rr)))[0]
+    jumps = np.linalg.norm(np.diff(aa, axis=0), axis=1)
+    assert jumps.max() < 2 * np.median(jumps) + 1e-8 * np.linalg.norm(aa, axis=1).max()
+
+
+# ── the fast mutual potential ─────────────────────────────────────────────────
+
+@pytest.mark.parametrize("integ", ["rk87", "lgvi"])
+def test_fast_mutual_potential_matches_original_loops(integ):
+    """The precomputed term tables give the original expansion's dynamics (4th order, polyhedra)."""
+    import f2bptoolkit as f2bp
+    out = {}
+    for fast in (True, False):
+        sim = _small_binary_sim(order=4)
+        sim.fast_potential = fast
+        integ_ = f2bp.RK87(tol=1e-12, out_dt=600.0) if integ == "rk87" else f2bp.LGVI(dt=30.0)
+        kw = {} if integ == "rk87" else {"nOut": 20}
+        res = sim.integrate(t_final=3 * 3600.0, integrator=integ_, **kw)
+        out[fast] = res
+    a, b = out[True], out[False]
+    assert np.allclose(a.times, b.times)
+    assert np.abs(a.position - b.position).max() < 1e-9 * np.abs(b.position).max()
+    assert np.abs(a.omega_secondary - b.omega_secondary).max() < 1e-9 * np.abs(b.omega_secondary).max()
+    assert np.abs(a.B_to_A - b.B_to_A).max() < 1e-9
+    assert np.allclose(a.potential_energy, b.potential_energy, rtol=1e-12)
+
+
+def test_far_field_switch_radius_and_blend_are_settable_per_body():
+    """ParticleField(k=, blend=): the switch sphere r_in = k * rmax and r_out = (1 + blend) r_in,
+    one value for both bodies or per body; k <= 1 (inside the body) is refused."""
+    sim, res = small_binary(order=2, t_final=3600.0)
+    bt = tp.BinaryTrajectory.from_results(res, et0=1000.0)
+    Vs = []
+    for ax in [(0.4, 0.38, 0.34), (0.09, 0.07, 0.06)]:
+        V, F = icosphere(2, 1.0, ax)
+        Vs.append(core.Polyhedron(V, F, 1.0e-9))
+    fc = tp.force_config(sun_tide=False, srp=False)
+    f = tp.ParticleField(bt, Vs[0], Vs[1], None, fc, k={0: 3.0, 1: 2.5}, blend=0.1)
+    for b, kb in ((0, 3.0), (1, 2.5)):
+        _, r_in, r_out = f.exterior[b]
+        assert r_in == pytest.approx(kb * Vs[b].rmax) and r_out == pytest.approx(1.1 * r_in)
+        assert f.gravity_report[b]["r_in_km"] == pytest.approx(r_in)
+    f2 = tp.ParticleField(bt, Vs[0], Vs[1], None, fc)          # the defaults: k 2, blend 0.04
+    assert f2.exterior[0][1] == pytest.approx(2.0 * Vs[0].rmax)
+    assert f2.exterior[0][2] == pytest.approx(1.04 * f2.exterior[0][1])
+    with pytest.raises(ValueError):
+        tp.ParticleField(bt, Vs[0], Vs[1], None, fc, k=0.9)

@@ -227,7 +227,7 @@ void poly_inertia_met(int q, double rho, string tet_file, string vert_file, cube
                     x3=vert((int)tet(a,2),span(1,3));
                     x=join_vert(x1,x2);
                     x=join_vert(x,x3);
-                    Ta=abs(det(x));
+                    Ta=det(x);   // signed: correct for any closed, outward-oriented mesh (abs() is only right for star-shaped ones)
                     (*T)(l,m,n)+=rho*Ta*tet_sums(l,m,n,x1(0,0),x2(0,0),x3(0,0),
                                                   x1(0,1),x2(0,1),x3(0,1),
                                                   x1(0,2),x2(0,2),x3(0,2));
@@ -296,7 +296,7 @@ void poly_moi_met(double rho, string tet_file, string vert_file, mat* I){
         p4=vert((int)tet(a,2),span(1,3));
         p=join_vert(p2,p3);
         p=join_vert(p,p4);
-        V=rho*abs(det(p))/6.;
+        V=rho*det(p)/6.;   // signed tetrahedron volume (see poly_inertia_met)
         (*I)(0,0)+=V*(pow(p1(0,1),2)+p1(0,1)*p2(0,1)+pow(p2(0,1),2)+p1(0,1)*p3(0,1)+p2(0,1)*p3(0,1)+pow(p3(0,1),2)+
                 pow(p1(0,2),2)+p1(0,2)*p2(0,2)+pow(p2(0,2),2)+p1(0,2)*p3(0,2)+p2(0,2)*p3(0,2)+pow(p3(0,2),2)+
                 p1(0,1)*p4(0,1)+p2(0,1)*p4(0,1)+p3(0,1)*p4(0,1)+pow(p4(0,1),2)+
@@ -719,6 +719,116 @@ void md_tidal_torque(mat* pos, mat* vel, mat* w1, mat* w2,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Fast mutual potential: precomputed term tables
+// ─────────────────────────────────────────────────────────────────────────────
+
+void build_fast_potential(int m, mat* t, sp_mat* a, sp_mat* b, const cube& TA, const cube& TB, FastPotential* F){
+    F->m = m; F->q = m;
+    F->pot.clear(); F->rot.clear();
+    int dim = m;
+    int qA = (int)TA.n_rows - 1;
+    int qB = m;                                   // TBp is (m+1)^3, as inertia_rot makes it
+    auto ia = [&](int i, int j, int k){ return i + (qA+1)*(j + (qA+1)*k); };
+    auto ib = [&](int i, int j, int k){ return i + (qB+1)*(j + (qB+1)*k); };
+    for(int n=0;n<m+1;n++){
+        for(int k=n;k>-1;k-=2){
+            double tk=(*t)(n,k/2);
+            for(int i1=0;i1<k+1;i1++) for(int i2=0;i2<k+1-i1;i2++) for(int i3=0;i3<k+1-i1-i2;i3++)
+            for(int i4=0;i4<k+1-i1-i2-i3;i4++) for(int i5=0;i5<k+1-i1-i2-i3-i4;i5++){
+                int i6=k-i1-i2-i3-i4-i5;
+                double av=(*a)(0,t_ind(k,i1,i2,i3,i4,i5,i6,dim+1));
+                if(av==0.) continue;
+                for(int j1=0;j1<n-k+1;j1++) for(int j2=0;j2<n-k+1-j1;j2++) for(int j3=0;j3<n-k+1-j1-j2;j3++)
+                for(int j4=0;j4<n-k+1-j1-j2-j3;j4++) for(int j5=0;j5<n-k+1-j1-j2-j3-j4;j5++){
+                    int j6=n-k-j1-j2-j3-j4-j5;
+                    double bv=(*b)(0,t_ind(n-k,j1,j2,j3,j4,j5,j6,dim+1));
+                    if(bv==0.) continue;
+                    PotTerm T;
+                    T.c=tk*av*bv; T.n=n; T.ex=i1+i4; T.ey=i2+i5; T.ez=i3+i6;
+                    T.ia=ia(i1+j1,i2+j2,i3+j3); T.ib=ib(i4+j4,i5+j5,i6+j6);
+                    F->pot.push_back(T);
+                }
+            }
+        }
+    }
+    // rotation of the secondary's integrals (inertia_rot / dT_dc)
+    int q=m;
+    int qT=(int)TB.n_rows-1;
+    auto it=[&](int i, int j, int k){ return i + (qT+1)*(j + (qT+1)*k); };
+    for(int l=0;l<q+1;l++) for(int mm=0;mm<q+1-l;mm++) for(int n=0;n<q+1-l-mm;n++)
+    for(int i1=0;i1<l+1;i1++) for(int j1=0;j1<l-i1+1;j1++) for(int i2=0;i2<mm+1;i2++) for(int j2=0;j2<mm-i2+1;j2++)
+    for(int i3=0;i3<n+1;i3++) for(int j3=0;j3<n-i3+1;j3++){
+        int s0=i1+i2+i3, s1=j1+j2+j3, s2=l+mm+n-s0-s1;
+        if(s0>q||s1>q||s2>q) continue;
+        RotTerm R;
+        R.mult=(factorial(l)/(factorial(i1)*factorial(j1)*factorial(l-i1-j1)))
+              *(factorial(mm)/(factorial(i2)*factorial(j2)*factorial(mm-i2-j2)))
+              *(factorial(n)/(factorial(i3)*factorial(j3)*factorial(n-i3-j3)));
+        R.dst=ib(l,mm,n); R.src=it(s0,s1,s2);
+        int E[9]={i1,j1,l-i1-j1,i2,j2,mm-i2-j2,i3,j3,n-i3-j3};
+        for(int k=0;k<9;k++) R.E[k]=(unsigned char)E[k];
+        F->rot.push_back(R);
+    }
+}
+
+void fast_mutual(const FastPotential& F, double G, const mat& C, const mat& r,
+                 const cube& TA, const cube& TB, cube* TBp, mat* du_dr, mat* duC, double* U){
+    const int m=F.m, q=F.q;
+    double x[3]={r(0,0),r(1,0),r(2,0)};
+    double R=std::sqrt(x[0]*x[0]+x[1]*x[1]+x[2]*x[2]);
+    double e[3]={x[0]/R,x[1]/R,x[2]/R};
+    double ep[3][16], rp[20];
+    for(int c=0;c<3;c++){ ep[c][0]=1.; for(int p=1;p<=m;p++) ep[c][p]=ep[c][p-1]*e[c]; }
+    rp[0]=1.; for(int p=1;p<=m+3;p++) rp[p]=rp[p-1]/R;          // R^-p
+    // W[ib] = sum c e^E TA[ia] R^-(n+1)
+    int nb=(q+1)*(q+1)*(q+1);
+    static thread_local std::vector<double> W, Tp;
+    W.assign(nb,0.); Tp.assign(nb,0.);
+    const double* ta=TA.memptr();
+    const double* tb=TB.memptr();
+    for(const PotTerm& T: F.pot)
+        W[T.ib]+=T.c*ep[0][T.ex]*ep[1][T.ey]*ep[2][T.ez]*ta[T.ia]*rp[T.n+1];
+    // rotated integrals and dU/dC in one pass
+    double cp[9][16];
+    for(int k=0;k<9;k++){ double v=C(k/3,k%3); cp[k][0]=1.; for(int p=1;p<=q;p++) cp[k][p]=cp[k][p-1]*v; }
+    double dC[9]={0,0,0,0,0,0,0,0,0};
+    for(const RotTerm& T: F.rot){
+        double f[9], pre[10], suf[10];
+        for(int k=0;k<9;k++) f[k]=cp[k][T.E[k]];
+        pre[0]=1.; for(int k=0;k<9;k++) pre[k+1]=pre[k]*f[k];
+        suf[9]=1.; for(int k=8;k>=0;k--) suf[k]=suf[k+1]*f[k];
+        double base=T.mult*tb[T.src];
+        Tp[T.dst]+=base*pre[9];
+        double w=W[T.dst]*base;
+        if(w!=0.) for(int k=0;k<9;k++) if(T.E[k]) dC[k]+=w*T.E[k]*cp[k][T.E[k]-1]*pre[k]*suf[k+1];
+    }
+    if(TBp){ (*TBp).zeros(q+1,q+1,q+1); std::copy(Tp.begin(),Tp.end(),(*TBp).memptr()); }
+    double u=0.; for(int i=0;i<nb;i++) u+=W[i]*Tp[i];
+    if(U) *U=-G*u;
+    if(duC){ (*duC).set_size(3,3); for(int k=0;k<9;k++) (*duC)(k/3,k%3)=-G*dC[k]; }
+    if(du_dr){
+        double S1=0., S2[3]={0.,0.,0.};
+        for(const PotTerm& T: F.pot){
+            double v=T.c*ta[T.ia]*Tp[T.ib];
+            if(v==0.) continue;
+            double ex=ep[0][T.ex], ey=ep[1][T.ey], ez=ep[2][T.ez];
+            S1+=(T.n+1)*rp[T.n+3]*v*ex*ey*ez;
+            double w=v*rp[T.n+1];
+            if(T.ex) S2[0]+=w*T.ex*ep[0][T.ex-1]*ey*ez;
+            if(T.ey) S2[1]+=w*T.ey*ex*ep[1][T.ey-1]*ez;
+            if(T.ez) S2[2]+=w*T.ez*ex*ey*ep[2][T.ez-1];
+        }
+        double R3=R*R*R;
+        (*du_dr).set_size(3,1);
+        for(int d=0;d<3;d++){
+            double g=-x[d]*S1;
+            for(int c=0;c<3;c++) g+=S2[c]*(((c==d)?R*R:0.)-x[c]*x[d])/R3;
+            (*du_dr)(d,0)=-G*g;
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Equations of motion
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -751,7 +861,8 @@ mat hou_ode(mat x, mat t, parameters inputs){
     mat wc_tilde=tilde_op(wc(0,0),wc(1,0),wc(2,0));
     mat ws_s=C.t()*ws;
     mat ws_tilde=tilde_op(ws_s(0,0),ws_s(1,0),ws_s(2,0));
-    inertia_rot(C,*(inputs.n),inputs.TB,inputs.TBp);
+    if(!inputs.fast||(*(inputs.flyby_toggle))==1||(*(inputs.helio_toggle))==1)
+        inertia_rot(C,*(inputs.n),inputs.TB,inputs.TBp);
 
     mat M_sa(3,1),M_sb(3,1);
     if((*(inputs.flyby_toggle))==1){
@@ -815,6 +926,12 @@ mat hou_ode(mat x, mat t, parameters inputs){
         (*(inputs.tt_orbit)).zeros();
     }
 
+    mat du_dr(3,1),du_dalpha(3,1),du_dbeta(3,1),du_dgam(3,1);
+    if(inputs.fast){
+        mat duC;
+        fast_mutual(*inputs.fast,*(inputs.G),C,r,*inputs.TA,*inputs.TB,inputs.TBp,&du_dr,&duC,nullptr);
+        du_dalpha=duC.col(0); du_dbeta=duC.col(1); du_dgam=duC.col(2);
+    } else {
     dT_dc(0,0,C,*(inputs.n),inputs.TB,&((*(inputs.dT))(0,0)));
     dT_dc(0,1,C,*(inputs.n),inputs.TB,&((*(inputs.dT))(0,1)));
     dT_dc(0,2,C,*(inputs.n),inputs.TB,&((*(inputs.dT))(0,2)));
@@ -825,7 +942,6 @@ mat hou_ode(mat x, mat t, parameters inputs){
     dT_dc(2,1,C,*(inputs.n),inputs.TB,&((*(inputs.dT))(2,1)));
     dT_dc(2,2,C,*(inputs.n),inputs.TB,&((*(inputs.dT))(2,2)));
 
-    mat du_dr(3,1),du_dalpha(3,1),du_dbeta(3,1),du_dgam(3,1);
     du_dr(0,0)=du_x(*(inputs.G),*(inputs.n),inputs.tk,inputs.a,inputs.b,e,R,0,inputs.TA,inputs.TBp);
     du_dr(1,0)=du_x(*(inputs.G),*(inputs.n),inputs.tk,inputs.a,inputs.b,e,R,1,inputs.TA,inputs.TBp);
     du_dr(2,0)=du_x(*(inputs.G),*(inputs.n),inputs.tk,inputs.a,inputs.b,e,R,2,inputs.TA,inputs.TBp);
@@ -838,6 +954,7 @@ mat hou_ode(mat x, mat t, parameters inputs){
     du_dgam(0,0)=du_c(*(inputs.G),*(inputs.n),inputs.tk,inputs.a,inputs.b,e,R,inputs.TA,&((*(inputs.dT))(0,2)));
     du_dgam(1,0)=du_c(*(inputs.G),*(inputs.n),inputs.tk,inputs.a,inputs.b,e,R,inputs.TA,&((*(inputs.dT))(1,2)));
     du_dgam(2,0)=du_c(*(inputs.G),*(inputs.n),inputs.tk,inputs.a,inputs.b,e,R,inputs.TA,&((*(inputs.dT))(2,2)));
+    }
 
     mat La=diagmat(*(inputs.IA))*wc;
     mat Lb=C*diagmat(*(inputs.IB))*ws_s;
@@ -871,6 +988,12 @@ mat hou_ode(mat x, mat t, parameters inputs){
 
 void map_potential_partials(mat* C, mat* r, parameters inputs,
                             mat* du_dr, mat* M){
+    if(inputs.fast){
+        mat duC;
+        fast_mutual(*inputs.fast,*(inputs.G),*C,*r,*inputs.TA,*inputs.TB,inputs.TBp,du_dr,&duC,nullptr);
+        (*M)=cross((*C).col(0),duC.col(0))+cross((*C).col(1),duC.col(1))+cross((*C).col(2),duC.col(2));
+        return;
+    }
     double R=norm(*r,2);
     mat e=(*r).t()/R;
     mat du_dalpha(3,1),du_dbeta(3,1),du_dgam(3,1);
@@ -1033,9 +1156,13 @@ static void push_state(double t_val, const mat& y,
     double R  = norm(r_vec, 2);
     mat e     = r_vec.t() / R;                       // (1,3) unit direction — matches hou_ode
     mat C     = y.cols(21, 29); C.reshape(3, 3); C = C.t();  // B→A rotation matrix
-    inertia_rot(C, *(inp.n), inp.TB, inp.TBp);
-    double U  = potential(*(inp.G), *(inp.n), inp.tk, inp.a, inp.b,
-                          e, R, inp.TA, inp.TBp);
+    double U;
+    if(inp.fast){
+        fast_mutual(*inp.fast, *(inp.G), C, r_vec, *inp.TA, *inp.TB, nullptr, nullptr, nullptr, &U);
+    } else {
+        inertia_rot(C, *(inp.n), inp.TB, inp.TBp);
+        U  = potential(*(inp.G), *(inp.n), inp.tk, inp.a, inp.b, e, R, inp.TA, inp.TBp);
+    }
     potential_out.push_back(U);
 }
 
@@ -1095,7 +1222,7 @@ static void rk4_lib(double t0, double tf, mat x0, double h, double out_freq,
 
 // RK7(8) Dormand-Prince adaptive
 static void rk87_lib(double t0, double tf, mat x0, double rel_tol, double out_freq,
-                     parameters inp,
+                     bool exact_out, parameters inp,
                      std::vector<double>& times_out,
                      std::vector<double>& states_out,
                      std::vector<double>& hyp_out,
@@ -1155,6 +1282,12 @@ static void rk87_lib(double t0, double tf, mat x0, double rel_tol, double out_fr
 
     while(t<tf){
         if(t+h>tf) h=tf-t;  // clamp step to hit tf exactly
+        // exact_out: shorten the step to land on the next output time (the free step is kept)
+        double h_free=h;
+        bool clamped=false;
+        if(decimate&&exact_out&&t+h>=t_next-1e-9*out_freq){
+            h=fmin(t_next,tf)-t; clamped=true;
+        }
         mat tm(1,1); tm(0,0)=t;
         // Stage 0: derivative at current state
         f.col(0)=hou_ode(x,tm,inp);
@@ -1168,9 +1301,11 @@ static void rk87_lib(double t0, double tf, mat x0, double rel_tol, double out_fr
         mat sol2=x+h*trans(f*b_7);
         double err=abs(norm(sol1-sol2,"inf"));
         double tau=rel_tol*norm(x,"inf");
-        if(err<=tau){
+        bool accepted=(err<=tau);
+        if(accepted){
             // Accept step: advance using the 7th-order solution
             t+=h; x=sol2;
+            if(clamped) t=fmin(t_next,tf);   // no round-off drift off the output grid
             if(*inp.flyby_toggle){
                 f0_hyp=kepler(inp.n_hyp,t,inp.e_hyp,inp.tau_hyp);
                 X_s=kepler2cart(inp.a_hyp,inp.e_hyp,inp.i_hyp,inp.RAAN_hyp,inp.om_hyp,f0_hyp,inp.G,inp.Mplanet);
@@ -1188,6 +1323,7 @@ static void rk87_lib(double t0, double tf, mat x0, double rel_tol, double out_fr
         if(err==0.) err=10.*eps;  // avoid divide-by-zero in step size update
         // Standard adaptive step size formula: h_new = 0.9 * h * (tau/err)^(1/8)
         h=fmin(hmax,0.9*h*pow(tau/err,powv));
+        if(clamped&&accepted) h=fmin(hmax,fmax(h,h_free));
         if(abs(h)<=eps) break;  // step size collapsed — stop
     }
 }
@@ -1302,9 +1438,15 @@ static void LGVI_lib(double t0, double tf, mat x0, double h, double out_freq,
         double R  = norm(r_vec, 2);
         mat e     = r_vec.t() / R;                       // (1,3) — matches hou_ode
         mat Cv    = yv.cols(21,29); Cv.reshape(3,3); Cv = Cv.t();
-        inertia_rot(Cv, *(inp.n), inp.TB, inp.TBp);
-        potential_out.push_back(
-            potential(*(inp.G), *(inp.n), inp.tk, inp.a, inp.b, e, R, inp.TA, inp.TBp));
+        if(inp.fast){
+            double U;
+            fast_mutual(*inp.fast, *(inp.G), Cv, r_vec, *inp.TA, *inp.TB, nullptr, nullptr, nullptr, &U);
+            potential_out.push_back(U);
+        } else {
+            inertia_rot(Cv, *(inp.n), inp.TB, inp.TBp);
+            potential_out.push_back(
+                potential(*(inp.G), *(inp.n), inp.tk, inp.a, inp.b, e, R, inp.TA, inp.TBp));
+        }
     };
 
     mat y=x0;
@@ -1489,6 +1631,11 @@ SimResult run_simulation(const SimConfig& cfg){
     inp.tt_2        =&tt_2;
     inp.tt_orbit    =&tt_orbit;
     inp.mean_motion =&mean_motv;
+    FastPotential fastp;
+    if(cfg.fast_potential&&order<=12){
+        build_fast_potential(order,&tk,&a,&b,TA,TB,&fastp);
+        inp.fast=&fastp;
+    }
 
     // Initial state (1×30 row vector)
     mat x0(1,30);
@@ -1508,7 +1655,7 @@ SimResult run_simulation(const SimConfig& cfg){
                      times_out,states_out,potential_out);
             break;
         case 3:
-            rk87_lib(cfg.t0,cfg.tf,x0,cfg.tol,out_freq,inp,
+            rk87_lib(cfg.t0,cfg.tf,x0,cfg.tol,out_freq,cfg.exact_out!=0,inp,
                      times_out,states_out,hyp_out,solar_out,potential_out);
             break;
         case 4:

@@ -24,6 +24,11 @@ If you use this package, please cite the references listed [below](#references).
   - `HeliocentricPerturbation` — differential solar gravity along a heliocentric orbit
   - `SolarGravityPerturbation` — Hill's problem approximation for solar gravity
   - `TidalTorquePerturbation` — Murray-Dermott tidal dissipation
+- **Test particles** — massless particles in a stored binary trajectory: polyhedron gravity of both
+  bodies, the Sun's tide, solar radiation pressure with eclipses, impact/escape fates, forward or
+  backward (see [Test particles](#test-particles))
+- **Fast mutual potential** — precomputed term tables (~75× faster force evaluations); RK87 with an
+  exact output grid
 - **SPICE integration** via `spiceypy` for loading ephemeris initial conditions
 - **Analysis tools** — energy/angular momentum conservation, eccentricity, mutual inclination, orbital period estimate
 - **Visualization** — matplotlib-based orbit, spin, attitude, and conservation plots
@@ -317,6 +322,86 @@ sim.set_state(
     A_to_N          = N_to_A.T,
 )
 ```
+
+---
+
+## Test particles
+
+Massless particles integrated in a stored binary trajectory (`f2bptoolkit.particles`, C++ in
+`src/particles.*`). Units km, km/s, s, km³/s²; the inertial frame N has its origin at the
+binary's barycentre; attitude matrices `R` map body-fixed vectors to N.
+
+**Forces** (each switchable with `particles.force_config(...)`):
+
+- exact constant-density polyhedron gravity (Werner & Scheeres 1997) of the primary and of the
+  secondary, each at its interpolated position and attitude. Use the same meshes as the binary's
+  mutual potential (the inertia integrals of a `PolyhedronShape` come from the same facets);
+- the Sun's tide relative to the barycentre, `GM_sun [(r_sun - r)/|r_sun - r|³ - r_sun/|r_sun|³]`,
+  from a tabulated ephemeris of the Sun relative to the barycentre (`SunEphemeris.from_spice`,
+  hourly, cubic Hermite; or `SunEphemeris.fixed` for a Sun fixed in N);
+- solar radiation pressure, cannonball: `C_r A/m · 4.5398e-6 N/m² · (1 au/d)²` away from the Sun,
+  zero when the ray from the particle to the Sun's centre hits either polyhedron (umbra of a point
+  Sun; no penumbra).
+
+**Integrator:** Prince–Dormand RK8(7)13M per particle (8th-order propagation; mixed
+`rtol`/`atol` per component), forward or backward in time, OpenMP over particles. Every
+accepted step is a sample, and a step is only accepted if the cubic Hermite interpolant
+(positions + velocities) is within `herm_tol` (default 2 mm) of the quintic one (+ accelerations)
+at mid-step, so the samples can be interpolated with cubic Hermite to well under 1 cm.
+
+**Fates:** after each step the Hermite path is swept against both meshes in their (moving) body
+frames in sub-chords of `sub_dt` s (default 20 s), giving `impact_primary`/`impact_secondary` with
+the impact time and the body-fixed site; `escape` when the distance from the barycentre exceeds
+`r_escape` (default 50 km). A particle started inside a body is `failed`. Integrating backward
+(`integrate_span`), the same events are the particle's *origin*: `launch_primary`/`launch_secondary`
+(with time and site) or `inbound` (came from beyond `r_escape`).
+
+```python
+import numpy as np, f2bptoolkit as f2bp
+from f2bptoolkit import particles as tp, mesh, _core
+
+res = sim.integrate(t_final=T, integrator=f2bp.RK87(tol=1e-12, out_dt=60.0))  # exact 60-s grid
+binary = tp.BinaryTrajectory.from_results(res, et0=et_ref)    # barycentric, km; .save('system.npz')
+V, F = mesh.read_obj("primary_principal.obj")                 # km, the body frame of A
+PA = _core.Polyhedron(V, F, GM_primary_km3_s2)                # likewise PB for the secondary
+sun = tp.SunEphemeris.from_spice(binary.et[0], binary.et[-1], center="MY_BARYCENTER")  # kernels furnished
+field = tp.ParticleField(binary, PA, PB, sun)
+out = field.integrate_span(et0, state0, et_start, et_end, cr_am=cram,
+                           cfg=tp.integ_config(rtol=1e-12, r_escape=50.0))
+# out: offsets, et, pos, vel, origin/_et/_site, fate/_et/_site, n_steps, n_eval, wall_s
+```
+
+**Gravity mode and cost.** By default (`ParticleField(..., gravity="hybrid")`) each body's
+exact polyhedron is used within the switch radius `r_in = k · rmax` (`rmax` its bounding radius),
+and beyond `r_out = (1 + blend) · r_in` an exterior spherical-harmonic expansion fitted to the
+same polyhedron (`particles.exterior_auto`: lowest degree with ≤ `tol` relative acceleration error
+on the switch sphere), C2-blended in between. The defaults are `k=2.0`, `blend=0.04`, `tol=1e-8`;
+`k` and `blend` take one value for both bodies or a dict per body, e.g.
+`ParticleField(binary, PA, PB, sun, k={0: 3.0, 1: 2.0})`. A larger `k` keeps the exact polyhedron
+further out (slower); a smaller one is cheaper. `field.gravity_report` gives each body's degree,
+`r_in_km`, `r_out_km` and fit errors; `exterior={0: (sh, r_in, r_out), ...}` passes precomputed fits.
+`gravity="exact"` uses the polyhedron everywhere (for a ~50k-facet mesh, ~6 ms per evaluation,
+~14 CPU-s per particle-day; hybrid ~0.7 CPU-s per particle-day).
+
+**Binary speed.** The mutual potential is evaluated from precomputed term tables
+(`Simulation.fast_potential`, default on; ~0.2 ms per evaluation at 4th order, vs ~15 ms for
+the original loops), so RK87 (tol 1e-12, exact 60-s output grid) runs at ~0.5 s per simulated
+day. `RK87(out_dt=...)` lands steps exactly on an output grid.
+
+Other entry points: `field.integrate(et0, state0, et1, cr_am)` (one direction), `field.accel(et, r, cr_am)`,
+`Polyhedron.field(points)` → (potential, acceleration, solid angle), `Polyhedron.segment_hit`,
+`Polyhedron.ray_hit`, `particles.save_particle_chunk`, and `mesh.decimate` / `mesh.to_principal`
+for preparing shape models (the mesh must be closed, with outward, consistently oriented facets;
+`Polyhedron` checks).
+
+Validated in `tests/test_particles.py`: gravity = gradient of the potential and Laplacian
+−4πGσ inside / 0 outside; point-mass far field and the sphere's interior field; mesh
+intersections; Jacobi constant of particles around a uniformly rotating body (< 1e-10);
+samples interpolate to < 1 cm against a far denser integration; radial infall time and site;
+impacts between steps; escape time; solar tide, SRP and eclipses against formulas; backward
+integration retracing the forward one; launch/impact symmetry; the binary's tabulation
+(barycentre at rest, velocities and body-frame angular velocities consistent with positions
+and attitudes).
 
 ---
 

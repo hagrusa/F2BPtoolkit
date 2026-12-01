@@ -1,0 +1,733 @@
+// particles.cpp — test particles in a stored F2BP binary trajectory (see particles.h).
+#include "particles.h"
+#include <cmath>
+#include <map>
+#include <stdexcept>
+#include <algorithm>
+#include <limits>
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+namespace f2bp {
+
+static inline double dot3(const double* a, const double* b) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; }
+static inline void cross3(const double* a, const double* b, double* c) {
+    c[0] = a[1]*b[2] - a[2]*b[1]; c[1] = a[2]*b[0] - a[0]*b[2]; c[2] = a[0]*b[1] - a[1]*b[0];
+}
+static inline double norm3(const double* a) { return std::sqrt(dot3(a, a)); }
+// y = R x, R row-major
+static inline void matvec(const double* R, const double* x, double* y) {
+    y[0] = R[0]*x[0] + R[1]*x[1] + R[2]*x[2];
+    y[1] = R[3]*x[0] + R[4]*x[1] + R[5]*x[2];
+    y[2] = R[6]*x[0] + R[7]*x[1] + R[8]*x[2];
+}
+// y = R^T x
+static inline void matTvec(const double* R, const double* x, double* y) {
+    y[0] = R[0]*x[0] + R[3]*x[1] + R[6]*x[2];
+    y[1] = R[1]*x[0] + R[4]*x[1] + R[7]*x[2];
+    y[2] = R[2]*x[0] + R[5]*x[1] + R[8]*x[2];
+}
+// symmetric dyad (xx,yy,zz,xy,xz,yz) times vector
+static inline void symvec(const double* S, const double* x, double* y) {
+    y[0] = S[0]*x[0] + S[3]*x[1] + S[4]*x[2];
+    y[1] = S[3]*x[0] + S[1]*x[1] + S[5]*x[2];
+    y[2] = S[4]*x[0] + S[5]*x[1] + S[2]*x[2];
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Polyhedron
+// ─────────────────────────────────────────────────────────────────────────────
+
+Polyhedron::Polyhedron(const std::vector<double>& V, const std::vector<int>& F, double GM)
+    : V_(V), F_(F) {
+    if (V.size() % 3 || F.size() % 3) throw std::invalid_argument("Polyhedron: V and F must be n x 3");
+    nv_ = (int)(V.size() / 3);
+    nf_ = (int)(F.size() / 3);
+    GM_ = GM;
+    for (int i : F) if (i < 0 || i >= nv_) throw std::invalid_argument("Polyhedron: facet index out of range");
+
+    // facet normals and signed volume
+    std::vector<double> nrm(3 * nf_);
+    double vol6 = 0.;
+    for (int f = 0; f < nf_; f++) {
+        const double* p1 = &V_[3*F_[3*f]];
+        const double* p2 = &V_[3*F_[3*f+1]];
+        const double* p3 = &V_[3*F_[3*f+2]];
+        double e1[3] = {p2[0]-p1[0], p2[1]-p1[1], p2[2]-p1[2]};
+        double e2[3] = {p3[0]-p1[0], p3[1]-p1[1], p3[2]-p1[2]};
+        double n[3]; cross3(e1, e2, n);
+        double nn = norm3(n);
+        if (!(nn > 0.)) throw std::invalid_argument("Polyhedron: degenerate facet");
+        for (int k = 0; k < 3; k++) nrm[3*f+k] = n[k] / nn;
+        double c[3]; cross3(p2, p3, c);
+        vol6 += dot3(p1, c);
+    }
+    volume_ = vol6 / 6.;
+    if (!(volume_ > 0.)) throw std::invalid_argument("Polyhedron: non-positive volume (facets must be counter-clockwise seen from outside)");
+    Gsig_ = GM_ / volume_;
+
+    Fd_.resize(6 * nf_);
+    for (int f = 0; f < nf_; f++) {
+        const double* n = &nrm[3*f];
+        double* S = &Fd_[6*f];
+        S[0] = n[0]*n[0]; S[1] = n[1]*n[1]; S[2] = n[2]*n[2];
+        S[3] = n[0]*n[1]; S[4] = n[0]*n[2]; S[5] = n[1]*n[2];
+    }
+
+    // edges: each undirected edge must be used exactly twice, in opposite directions
+    std::map<long long, int> idx;           // key (min,max) -> edge id
+    std::vector<int> first_dir;             // the from-vertex of the first use
+    std::vector<int> uses;
+    std::vector<double> dy;                 // 9 per edge (full dyad sum)
+    for (int f = 0; f < nf_; f++) {
+        for (int k = 0; k < 3; k++) {
+            int i = F_[3*f+k], j = F_[3*f+(k+1)%3];
+            long long key = (long long)std::min(i, j) * nv_ + std::max(i, j);
+            auto it = idx.find(key);
+            int e;
+            if (it == idx.end()) {
+                e = (int)E_.size() / 2;
+                idx[key] = e;
+                E_.push_back(i); E_.push_back(j);
+                first_dir.push_back(i);
+                uses.push_back(0);
+                dy.resize(dy.size() + 9, 0.);
+            } else {
+                e = it->second;
+                if (first_dir[e] == i) throw std::invalid_argument("Polyhedron: inconsistent facet orientation");
+            }
+            uses[e]++;
+            const double* pi = &V_[3*i];
+            const double* pj = &V_[3*j];
+            double d[3] = {pj[0]-pi[0], pj[1]-pi[1], pj[2]-pi[2]};
+            double dl = norm3(d);
+            for (int m = 0; m < 3; m++) d[m] /= dl;
+            const double* n = &nrm[3*f];
+            double ne[3]; cross3(d, n, ne);       // outward edge normal in the facet plane
+            for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) dy[9*e + 3*a + b] += n[a] * ne[b];
+        }
+    }
+    ne_ = (int)E_.size() / 2;
+    for (int e = 0; e < ne_; e++) if (uses[e] != 2) throw std::invalid_argument("Polyhedron: mesh is not closed (an edge is not shared by exactly two facets)");
+    if (nv_ - ne_ + nf_ != 2) {
+        // genus != 0 is allowed physically, but our meshes are spheres topologically; warn by exception text only if Euler fails badly
+    }
+    Ed_.resize(6 * ne_);
+    Ee_.resize(ne_);
+    for (int e = 0; e < ne_; e++) {
+        const double* D = &dy[9*e];
+        double* S = &Ed_[6*e];
+        S[0] = D[0]; S[1] = D[4]; S[2] = D[8];
+        S[3] = 0.5*(D[1]+D[3]); S[4] = 0.5*(D[2]+D[6]); S[5] = 0.5*(D[5]+D[7]);
+        const double* pi = &V_[3*E_[2*e]];
+        const double* pj = &V_[3*E_[2*e+1]];
+        double d[3] = {pj[0]-pi[0], pj[1]-pi[1], pj[2]-pi[2]};
+        Ee_[e] = norm3(d);
+    }
+    rmax_ = 0.;
+    for (int i = 0; i < nv_; i++) rmax_ = std::max(rmax_, norm3(&V_[3*i]));
+}
+
+void Polyhedron::field(const double p[3], double* U, double a[3], double* omega) const {
+    static thread_local std::vector<double> R;   // r_i = V_i - p, and |r_i|
+    R.resize(4 * (size_t)nv_);
+    for (int i = 0; i < nv_; i++) {
+        double* r = &R[4*i];
+        r[0] = V_[3*i] - p[0]; r[1] = V_[3*i+1] - p[1]; r[2] = V_[3*i+2] - p[2];
+        r[3] = std::sqrt(r[0]*r[0] + r[1]*r[1] + r[2]*r[2]);
+    }
+    double ue = 0., ae[3] = {0., 0., 0.};
+    for (int e = 0; e < ne_; e++) {
+        const double* ri = &R[4*E_[2*e]];
+        const double* rj = &R[4*E_[2*e+1]];
+        double s = ri[3] + rj[3];
+        double L = std::log((s + Ee_[e]) / (s - Ee_[e]));
+        double v[3]; symvec(&Ed_[6*e], ri, v);
+        ue += L * dot3(ri, v);
+        ae[0] += L*v[0]; ae[1] += L*v[1]; ae[2] += L*v[2];
+    }
+    double uf = 0., af[3] = {0., 0., 0.}, om = 0.;
+    for (int f = 0; f < nf_; f++) {
+        const double* r1 = &R[4*F_[3*f]];
+        const double* r2 = &R[4*F_[3*f+1]];
+        const double* r3 = &R[4*F_[3*f+2]];
+        double c[3]; cross3(r2, r3, c);
+        double num = dot3(r1, c);
+        double den = r1[3]*r2[3]*r3[3] + r1[3]*dot3(r2, r3) + r2[3]*dot3(r3, r1) + r3[3]*dot3(r1, r2);
+        double w = 2. * std::atan2(num, den);
+        double v[3]; symvec(&Fd_[6*f], r1, v);
+        uf += w * dot3(r1, v);
+        af[0] += w*v[0]; af[1] += w*v[1]; af[2] += w*v[2];
+        om += w;
+    }
+    if (U) *U = 0.5 * Gsig_ * (ue - uf);
+    if (a) for (int k = 0; k < 3; k++) a[k] = Gsig_ * (-ae[k] + af[k]);
+    if (omega) *omega = om;
+}
+
+bool Polyhedron::inside(const double p[3]) const {
+    double om; field(p, nullptr, nullptr, &om);
+    return om > 2. * M_PI;
+}
+
+// Moller-Trumbore; returns the ray parameter t (in units of |d|) or -1.
+static inline double tri_hit(const double* o, const double* d, const double* v0, const double* v1, const double* v2) {
+    double e1[3] = {v1[0]-v0[0], v1[1]-v0[1], v1[2]-v0[2]};
+    double e2[3] = {v2[0]-v0[0], v2[1]-v0[1], v2[2]-v0[2]};
+    double pv[3]; cross3(d, e2, pv);
+    double det = dot3(e1, pv);
+    if (std::fabs(det) < 1e-300) return -1.;
+    double inv = 1. / det;
+    double tv[3] = {o[0]-v0[0], o[1]-v0[1], o[2]-v0[2]};
+    double u = dot3(tv, pv) * inv;
+    if (u < 0. || u > 1.) return -1.;
+    double qv[3]; cross3(tv, e1, qv);
+    double v = dot3(d, qv) * inv;
+    if (v < 0. || u + v > 1.) return -1.;
+    return dot3(e2, qv) * inv;
+}
+
+bool Polyhedron::segment_hit(const double p0[3], const double p1[3], double* s, double hit[3]) const {
+    double d[3] = {p1[0]-p0[0], p1[1]-p0[1], p1[2]-p0[2]};
+    // bounding sphere: closest point of the segment to the origin
+    double dd = dot3(d, d);
+    double tc = dd > 0. ? std::min(1., std::max(0., -dot3(p0, d) / dd)) : 0.;
+    double c[3] = {p0[0]+tc*d[0], p0[1]+tc*d[1], p0[2]+tc*d[2]};
+    if (norm3(c) > rmax_ * (1. + 1e-9)) return false;
+    double best = 2.;
+    for (int f = 0; f < nf_; f++) {
+        double t = tri_hit(p0, d, &V_[3*F_[3*f]], &V_[3*F_[3*f+1]], &V_[3*F_[3*f+2]]);
+        if (t >= 0. && t <= 1. && t < best) best = t;
+    }
+    if (best > 1.) return false;
+    if (s) *s = best;
+    if (hit) for (int k = 0; k < 3; k++) hit[k] = p0[k] + best * d[k];
+    return true;
+}
+
+bool Polyhedron::ray_hit(const double p[3], const double d[3], double tmin) const {
+    double tc = -dot3(p, d);
+    double pp = dot3(p, p);
+    double r2 = rmax_ * rmax_ * (1. + 1e-9);
+    if (pp > r2) {
+        if (tc <= 0.) return false;                 // body behind the ray origin
+        if (pp - tc * tc > r2) return false;        // ray misses the bounding sphere
+    }
+    for (int f = 0; f < nf_; f++) {
+        double t = tri_hit(p, d, &V_[3*F_[3*f]], &V_[3*F_[3*f+1]], &V_[3*F_[3*f+2]]);
+        if (t > tmin) return true;
+    }
+    return false;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SphHarm
+// ─────────────────────────────────────────────────────────────────────────────
+
+SphHarm::SphHarm(int N, double R, double GM, const std::vector<double>& C, const std::vector<double>& S)
+    : N_(N), R_(R), GM_(GM), C_(C), S_(S) {
+    if (N < 0 || (int)C.size() != ncoef(N) || (int)S.size() != ncoef(N))
+        throw std::invalid_argument("SphHarm: C and S must have (N+1)(N+2)/2 entries");
+}
+
+// V, W up to degree M (index n(n+1)/2 + m), Montenbruck & Gill eq. 3.29-3.31
+static void vw(int M, double R, const double* p, double* V, double* W) {
+    double r2 = p[0]*p[0] + p[1]*p[1] + p[2]*p[2];
+    double x0 = R * p[0] / r2, y0 = R * p[1] / r2, z0 = R * p[2] / r2, rho = R * R / r2;
+    auto I = [](int n, int m) { return n * (n + 1) / 2 + m; };
+    V[0] = R / std::sqrt(r2); W[0] = 0.;
+    for (int m = 0; m <= M; m++) {
+        if (m > 0) {
+            double v = V[I(m-1, m-1)], w = W[I(m-1, m-1)];
+            V[I(m, m)] = (2*m - 1) * (x0 * v - y0 * w);
+            W[I(m, m)] = (2*m - 1) * (x0 * w + y0 * v);
+        }
+        if (m + 1 <= M) {
+            V[I(m+1, m)] = (2*m + 1) * z0 * V[I(m, m)];
+            W[I(m+1, m)] = (2*m + 1) * z0 * W[I(m, m)];
+        }
+        for (int n = m + 2; n <= M; n++) {
+            V[I(n, m)] = ((2*n - 1) * z0 * V[I(n-1, m)] - (n + m - 1) * rho * V[I(n-2, m)]) / (n - m);
+            W[I(n, m)] = ((2*n - 1) * z0 * W[I(n-1, m)] - (n + m - 1) * rho * W[I(n-2, m)]) / (n - m);
+        }
+    }
+}
+
+void SphHarm::basis(int N, double R, const double p[3], double* out) {
+    int nc = ncoef(N);
+    vw(N, R, p, out, out + nc);
+}
+
+void SphHarm::field(const double p[3], double* U, double a[3]) const {
+    static thread_local std::vector<double> V, W;
+    int M = N_ + 1, nc = ncoef(M);
+    V.resize(nc); W.resize(nc);
+    vw(M, R_, p, V.data(), W.data());
+    auto I = [](int n, int m) { return n * (n + 1) / 2 + m; };
+    double u = 0., ax = 0., ay = 0., az = 0.;
+    for (int n = 0; n <= N_; n++) {
+        for (int m = 0; m <= n; m++) {
+            double C = C_[I(n, m)], S = S_[I(n, m)];
+            u += C * V[I(n, m)] + S * W[I(n, m)];
+            if (m == 0) {
+                ax -= C * V[I(n+1, 1)];
+                ay -= C * W[I(n+1, 1)];
+            } else {
+                double f = (double)(n - m + 2) * (n - m + 1);
+                ax += 0.5 * ((-C * V[I(n+1, m+1)] - S * W[I(n+1, m+1)]) + f * (C * V[I(n+1, m-1)] + S * W[I(n+1, m-1)]));
+                ay += 0.5 * ((-C * W[I(n+1, m+1)] + S * V[I(n+1, m+1)]) + f * (-C * W[I(n+1, m-1)] + S * V[I(n+1, m-1)]));
+            }
+            az += (n - m + 1) * (-C * V[I(n+1, m)] - S * W[I(n+1, m)]);
+        }
+    }
+    double k = GM_ / R_;
+    if (U) *U = k * u;
+    if (a) { a[0] = k / R_ * ax; a[1] = k / R_ * ay; a[2] = k / R_ * az; }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// HermiteTable
+// ─────────────────────────────────────────────────────────────────────────────
+
+static void quat_to_R(const double* q, double* R) {
+    double w = q[0], x = q[1], y = q[2], z = q[3];
+    double n = std::sqrt(w*w + x*x + y*y + z*z);
+    w /= n; x /= n; y /= n; z /= n;
+    R[0] = 1 - 2*(y*y + z*z); R[1] = 2*(x*y - w*z);     R[2] = 2*(x*z + w*y);
+    R[3] = 2*(x*y + w*z);     R[4] = 1 - 2*(x*x + z*z); R[5] = 2*(y*z - w*x);
+    R[6] = 2*(x*z - w*y);     R[7] = 2*(y*z + w*x);     R[8] = 1 - 2*(x*x + y*y);
+}
+
+HermiteTable::HermiteTable(const std::vector<double>& t, const std::vector<double>& pos,
+                           const std::vector<double>& vel, const std::vector<double>& q,
+                           const std::vector<double>& w)
+    : t_(t), p_(pos), v_(vel), q_(q) {
+    size_t n = t.size();
+    if (n < 2) throw std::invalid_argument("HermiteTable: need >= 2 samples");
+    if (pos.size() != 3*n || vel.size() != 3*n) throw std::invalid_argument("HermiteTable: pos/vel must be n x 3");
+    for (size_t i = 1; i < n; i++) if (!(t[i] > t[i-1])) throw std::invalid_argument("HermiteTable: times must increase strictly");
+    if (!q.empty()) {
+        if (q.size() != 4*n || w.size() != 3*n) throw std::invalid_argument("HermiteTable: q must be n x 4 and w n x 3");
+        // quaternion rate qdot = 0.5 q (x) (0, w_body); make the sequence sign-continuous
+        for (size_t i = 1; i < n; i++) {
+            double d = 0.; for (int k = 0; k < 4; k++) d += q_[4*i+k] * q_[4*(i-1)+k];
+            if (d < 0.) for (int k = 0; k < 4; k++) q_[4*i+k] = -q_[4*i+k];
+        }
+        qd_.resize(4*n);
+        for (size_t i = 0; i < n; i++) {
+            const double* a = &q_[4*i];
+            const double* b = &w[3*i];
+            qd_[4*i]   = 0.5 * (-a[1]*b[0] - a[2]*b[1] - a[3]*b[2]);
+            qd_[4*i+1] = 0.5 * ( a[0]*b[0] + a[2]*b[2] - a[3]*b[1]);
+            qd_[4*i+2] = 0.5 * ( a[0]*b[1] + a[3]*b[0] - a[1]*b[2]);
+            qd_[4*i+3] = 0.5 * ( a[0]*b[2] + a[1]*b[1] - a[2]*b[0]);
+        }
+    }
+    dt_ = (t.back() - t.front()) / (double)(n - 1);
+    uniform_ = true;
+    for (size_t i = 1; i < n; i++)
+        if (std::fabs((t[i] - t[i-1]) - dt_) > 1e-9 * dt_ + 1e-9) { uniform_ = false; break; }
+}
+
+size_t HermiteTable::locate(double t) const {
+    size_t n = t_.size();
+    size_t k;
+    if (uniform_) {
+        double x = (t - t_[0]) / dt_;
+        if (x <= 0.) return 0;
+        k = (size_t)x;
+        if (k > n - 2) k = n - 2;
+        // guard against round-off at the cell boundary
+        while (k > 0 && t < t_[k]) k--;
+        while (k < n - 2 && t > t_[k+1]) k++;
+        return k;
+    }
+    auto it = std::upper_bound(t_.begin(), t_.end(), t);
+    if (it == t_.begin()) return 0;
+    k = (size_t)(it - t_.begin()) - 1;
+    if (k > n - 2) k = n - 2;
+    return k;
+}
+
+void HermiteTable::eval(double t, double pos[3], double vel[3], double* R) const {
+    size_t k = locate(t);
+    double h = t_[k+1] - t_[k];
+    double s = (t - t_[k]) / h;
+    double s2 = s*s, s3 = s2*s;
+    double h00 = 2*s3 - 3*s2 + 1, h10 = s3 - 2*s2 + s, h01 = -2*s3 + 3*s2, h11 = s3 - s2;
+    double d00 = (6*s2 - 6*s) / h, d10 = 3*s2 - 4*s + 1, d01 = (-6*s2 + 6*s) / h, d11 = 3*s2 - 2*s;
+    const double *p0 = &p_[3*k], *p1 = &p_[3*k+3], *v0 = &v_[3*k], *v1 = &v_[3*k+3];
+    for (int i = 0; i < 3; i++) {
+        if (pos) pos[i] = h00*p0[i] + h10*h*v0[i] + h01*p1[i] + h11*h*v1[i];
+        if (vel) vel[i] = d00*p0[i] + d10*v0[i] + d01*p1[i] + d11*v1[i];
+    }
+    if (R && !q_.empty()) {
+        const double *q0 = &q_[4*k], *q1 = &q_[4*k+4], *qd0 = &qd_[4*k], *qd1 = &qd_[4*k+4];
+        double q[4];
+        for (int i = 0; i < 4; i++) q[i] = h00*q0[i] + h10*h*qd0[i] + h01*q1[i] + h11*h*qd1[i];
+        quat_to_R(q, R);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ForceModel
+// ─────────────────────────────────────────────────────────────────────────────
+
+void ForceModel::pose(int k, double t, double pos[3], double vel[3], double R[9]) const {
+    const HermiteTable* tb = k == 0 ? binA_ : binB_;
+    tb->eval(t, pos, vel, R);
+}
+
+double ForceModel::tmin() const {
+    double t = -std::numeric_limits<double>::infinity();
+    if (binA_) t = std::max(t, binA_->t0());
+    if (binB_) t = std::max(t, binB_->t0());
+    if (sun_ && (cfg_.sun_tide || cfg_.srp)) t = std::max(t, sun_->t0());
+    return t;
+}
+double ForceModel::tmax() const {
+    double t = std::numeric_limits<double>::infinity();
+    if (binA_) t = std::min(t, binA_->t1());
+    if (binB_) t = std::min(t, binB_->t1());
+    if (sun_ && (cfg_.sun_tide || cfg_.srp)) t = std::min(t, sun_->t1());
+    return t;
+}
+
+void ForceModel::accel(double t, const double r[3], double cram, double a[3],
+                       double* omegaA, double* omegaB, int* shadow) const {
+    a[0] = a[1] = a[2] = 0.;
+    double om[2] = {0., 0.};
+    double Rb[2][9], rb[2][3];
+    bool have[2] = {false, false};
+    for (int k = 0; k < 2; k++) {
+        const Polyhedron* P = body(k);
+        const HermiteTable* tb = k == 0 ? binA_ : binB_;
+        if (!enabled(k) || !P || !tb) continue;
+        tb->eval(t, rb[k], nullptr, Rb[k]);
+        have[k] = true;
+        double d[3] = {r[0]-rb[k][0], r[1]-rb[k][1], r[2]-rb[k][2]};
+        double pb[3]; matTvec(Rb[k], d, pb);
+        double ab[3];
+        double rr = ext_[k] ? norm3(pb) : 0.;
+        if (ext_[k] && rr >= rout_[k]) { ext_[k]->field(pb, nullptr, ab); om[k] = 0.; }
+        else {
+            P->field(pb, nullptr, ab, &om[k]);
+            if (ext_[k] && rr > rin_[k]) {
+                double x = (rr - rin_[k]) / (rout_[k] - rin_[k]);
+                double w = x * x * x * (x * (6. * x - 15.) + 10.);     // smootherstep: C2 at both ends
+                double ae[3]; ext_[k]->field(pb, nullptr, ae);
+                for (int i = 0; i < 3; i++) ab[i] = (1. - w) * ab[i] + w * ae[i];
+            }
+        }
+        double an[3]; matvec(Rb[k], ab, an);
+        a[0] += an[0]; a[1] += an[1]; a[2] += an[2];
+    }
+    if (omegaA) *omegaA = om[0];
+    if (omegaB) *omegaB = om[1];
+    int shad = 0;
+    if (sun_ && (cfg_.sun_tide || cfg_.srp)) {
+        double rs[3]; sun_->eval(t, rs, nullptr, nullptr);
+        double d[3] = {r[0]-rs[0], r[1]-rs[1], r[2]-rs[2]};     // Sun -> particle
+        double dn = norm3(d);
+        if (cfg_.sun_tide) {
+            double rsn = norm3(rs);
+            double c1 = cfg_.GM_sun / (dn*dn*dn), c0 = cfg_.GM_sun / (rsn*rsn*rsn);
+            for (int i = 0; i < 3; i++) a[i] += -c1 * d[i] - c0 * rs[i];
+        }
+        if (cfg_.srp && cram > 0.) {
+            double u[3] = {-d[0]/dn, -d[1]/dn, -d[2]/dn};        // toward the Sun
+            if (cfg_.eclipse) {
+                for (int k = 0; k < 2 && !shad; k++) {
+                    const Polyhedron* P = body(k);
+                    const HermiteTable* tb = k == 0 ? binA_ : binB_;
+                    if (!P || !tb) continue;
+                    if (!have[k]) { tb->eval(t, rb[k], nullptr, Rb[k]); have[k] = true; }
+                    double dd[3] = {r[0]-rb[k][0], r[1]-rb[k][1], r[2]-rb[k][2]};
+                    double pb[3], ub[3]; matTvec(Rb[k], dd, pb); matTvec(Rb[k], u, ub);
+                    if (P->ray_hit(pb, ub, 1e-9)) shad = k + 1;
+                }
+            }
+            if (!shad) {
+                double s = cram * cfg_.P_srp_1au * (cfg_.au_km/dn) * (cfg_.au_km/dn) * 1e-3;   // m/s^2 -> km/s^2
+                for (int i = 0; i < 3; i++) a[i] += s * d[i] / dn;
+            }
+        }
+    }
+    if (shadow) *shadow = shad;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Integrator: Prince & Dormand (1981) RK8(7)13M, propagating the 8th-order solution
+// ─────────────────────────────────────────────────────────────────────────────
+
+namespace {
+const double C_[13] = {0., 1./18., 1./12., 1./8., 5./16., 3./8., 59./400., 93./200.,
+                       5490023248./9719169821., 13./20., 1201146811./1299019798., 1., 1.};
+// A[i][j-1]: weight of stage i in stage j (the toolkit's GUBAS tableau layout)
+const double A_[13][12] = {
+ {1./18., 1./48., 1./32., 5./16., 3./80., 29443841./614563906., 16016141./946692911., 39632708./573591083., 246121993./1340847787., -1028468189./846180014., 185892177./718116043., 403863854./491063109.},
+ {0., 1./16., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.},
+ {0., 0., 3./32., -75./64., 0., 0., 0., 0., 0., 0., 0., 0.},
+ {0., 0., 0., 75./64., 3./16., 77736538./692538347., 61564180./158732637., -433636366./683701615., -37695042795./15268766246., 8478235783./508512852., -3185094517./667107341., -5068492393./434740067.},
+ {0., 0., 0., 0., 3./20., -28693883./1125000000., 22789713./633445777., -421739975./2616292301., -309121744./1061227803., 1311729495./1432422823., -477755414./1098053517., -411421997./543043805.},
+ {0., 0., 0., 0., 0., 23124283./1800000000., 545815736./2771057229., 100302831./723423059., -12992083./490766935., -10304129995./1701304382., -703635378./230739211., 652783627./914296604.},
+ {0., 0., 0., 0., 0., 0., -180193667./1043307555., 790204164./839813087., 6005943493./2108947869., -48777925059./3047939560., 5731566787./1027545527., 11173962825./925320556.},
+ {0., 0., 0., 0., 0., 0., 0., 800635310./3783071287., 393006217./1396673457., 15336726248./1032824649., 5232866602./850066563., -13158990841./6184727034.},
+ {0., 0., 0., 0., 0., 0., 0., 0., 123872331./1001029789., -45442868181./3398467696., -4093664535./808688257., 3936647629./1978049680.},
+ {0., 0., 0., 0., 0., 0., 0., 0., 0., 3065993473./597172653., 3962137247./1805957418., -160528059./685178525.},
+ {0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 65686358./487910083., 248638103./1413531060.},
+ {0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.},
+ {0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.}};
+const double B8_[13] = {14005451./335480064., 0., 0., 0., 0., -59238493./1068277825., 181606767./758867731.,
+                        561292985./797845732., -1041891430./1371343529., 760417239./1151165299.,
+                        118820643./751138087., -528747749./2220607170., 1./4.};
+const double B7_[13] = {13451932./455176623., 0., 0., 0., 0., -808719846./976000145., 1757004468./5645159321.,
+                        656045339./265891186., -3867574721./1518517206., 465885868./322736535.,
+                        53011238./667516719., 2./45., 0.};
+
+struct Deriv {
+    const ForceModel& fm; double cram; long* nev;
+    void operator()(double t, const double* y, double* f, double* omA, double* omB) const {
+        f[0] = y[3]; f[1] = y[4]; f[2] = y[5];
+        fm.accel(t, y, cram, f + 3, omA, omB, nullptr);
+        (*nev)++;
+    }
+};
+
+// cubic Hermite state at time t inside a step [t0, t0+h]
+inline void herm(double t0, double h, const double* y0, const double* f0,
+                 const double* y1, const double* f1, double t, double* y) {
+    double s = (t - t0) / h, s2 = s*s, s3 = s2*s;
+    double h00 = 2*s3 - 3*s2 + 1, h10 = s3 - 2*s2 + s, h01 = -2*s3 + 3*s2, h11 = s3 - s2;
+    double d00 = (6*s2 - 6*s) / h, d10 = 3*s2 - 4*s + 1, d01 = (-6*s2 + 6*s) / h, d11 = 3*s2 - 2*s;
+    for (int i = 0; i < 3; i++) {
+        y[i]   = h00*y0[i] + h10*h*y0[3+i] + h01*y1[i] + h11*h*y1[3+i];
+        y[3+i] = d00*y0[i] + d10*y0[3+i] + d01*y1[i] + d11*y1[3+i];
+    }
+    (void)f0; (void)f1;
+}
+
+void integrate_one(const ForceModel& fm, double t0, const double* y0, double t1, double cram,
+                   const IntegConfig& ic, ParticleOut& out) {
+#ifdef _OPENMP
+    double w0 = omp_get_wtime();
+#endif
+    long nev = 0;
+    Deriv F{fm, cram, &nev};
+    double y[6], f[6], k[13][6], ytmp[6], y8[6], y7[6], ynew[6], fnew[6];
+    for (int i = 0; i < 6; i++) y[i] = y0[i];
+    double t = t0;
+    double omA, omB;
+    F(t, y, f, &omA, &omB);
+    out.t.push_back(t);
+    out.y.insert(out.y.end(), y, y + 6);
+    if (omA > 2.*M_PI || omB > 2.*M_PI) {
+        out.fate = FAILED; out.fate_t = t;   // starts inside a body
+        out.site[0] = out.site[1] = out.site[2] = std::nan("");
+        out.n_eval = nev;
+        return;
+    }
+    const double dir = t1 >= t0 ? 1. : -1.;      // backward when t1 < t0 (h below is the step's magnitude)
+    double h = std::min(ic.hmax, std::max(1.0, 1e-3 * std::fabs(t1 - t0)));
+    h = std::min(h, 10.);
+    const double atol[6] = {ic.atol_pos, ic.atol_pos, ic.atol_pos, ic.atol_vel, ic.atol_vel, ic.atol_vel};
+    out.fate = ALIVE;
+    while (dir * (t1 - t) > 0.) {
+        if (out.n_steps + out.n_reject > ic.max_steps || h < ic.hmin) { out.fate = FAILED; break; }
+        double hs = dir * std::min(h, std::fabs(t1 - t));     // signed step
+        bool last = (std::fabs(hs) >= std::fabs(t1 - t));
+        for (int i = 0; i < 6; i++) k[0][i] = f[i];
+        for (int j = 1; j < 13; j++) {
+            for (int i = 0; i < 6; i++) {
+                double s = 0.;
+                for (int m = 0; m < j; m++) s += A_[m][j-1] * k[m][i];
+                ytmp[i] = y[i] + hs * s;
+            }
+            F(t + C_[j] * hs, ytmp, k[j], nullptr, nullptr);
+        }
+        double err = 0.;
+        for (int i = 0; i < 6; i++) {
+            double s8 = 0., s7 = 0.;
+            for (int m = 0; m < 13; m++) { s8 += B8_[m] * k[m][i]; s7 += B7_[m] * k[m][i]; }
+            y8[i] = y[i] + hs * s8; y7[i] = y[i] + hs * s7;
+            double sc = atol[i] + ic.rtol * std::max(std::fabs(y[i]), std::fabs(y8[i]));
+            err = std::max(err, std::fabs(y8[i] - y7[i]) / sc);
+        }
+        if (!(err <= 1.)) {
+            out.n_reject++;
+            double fac = std::isfinite(err) ? std::max(0.2, 0.9 * std::pow(err, -1./8.)) : 0.2;
+            h = std::fabs(hs) * fac;
+            continue;
+        }
+        for (int i = 0; i < 6; i++) ynew[i] = y8[i];
+        double tn = last ? t1 : t + hs;
+        F(tn, ynew, fnew, &omA, &omB);
+        // Hermite rule: cubic vs quintic Hermite at the midpoint
+        double hd = 0.;
+        for (int i = 0; i < 3; i++) {
+            double d = hs/32. * (y[3+i] - ynew[3+i]) + hs*hs/64. * (f[3+i] + fnew[3+i]);
+            hd += d*d;
+        }
+        hd = std::sqrt(hd);
+        if (hd > ic.herm_tol) {
+            out.n_reject++;
+            h = std::fabs(hs) * std::max(0.2, std::min(0.9, 0.9 * std::pow(ic.herm_tol / hd, 0.25)));
+            continue;
+        }
+        // events --------------------------------------------------------------
+        int fate = ALIVE; double tf = tn; double site[3] = {0., 0., 0.};
+        // impacts
+        for (int b = 0; b < 2 && fate == ALIVE; b++) {
+            const Polyhedron* P = fm.body(b);
+            if (!fm.enabled(b) || !P) continue;
+            double pb0[3], vb0[3], pb1[3], vb1[3], R[9];
+            fm.pose(b, t, pb0, vb0, R);
+            fm.pose(b, tn, pb1, vb1, R);
+            double d0[3], d1[3], u0[3], u1[3];
+            for (int i = 0; i < 3; i++) { d0[i] = y[i]-pb0[i]; d1[i] = ynew[i]-pb1[i]; u0[i] = y[3+i]-vb0[i]; u1[i] = ynew[3+i]-vb1[i]; }
+            double vmax = 1.2 * std::max(norm3(u0), norm3(u1));
+            double dmin = 0.5 * (norm3(d0) + norm3(d1) - vmax * std::fabs(hs));
+            bool ins = (b == 0 ? omA : omB) > 2.*M_PI;
+            if (dmin > P->rmax() * 1.01 + 1e-3 && !ins) continue;
+            for (int pass = 0; pass < 2 && fate == ALIVE; pass++) {
+                int K = pass == 0 ? std::max(4, (int)std::ceil(std::fabs(hs) / ic.sub_dt)) : 512;
+                double tp = t, pp[3];
+                { double Rr[9], pbb[3]; fm.pose(b, tp, pbb, nullptr, Rr); double dd[3] = {y[0]-pbb[0], y[1]-pbb[1], y[2]-pbb[2]}; matTvec(Rr, dd, pp); }
+                for (int j = 1; j <= K; j++) {
+                    double tq = (j == K) ? tn : t + hs * (double)j / K;
+                    double yq[6]; herm(t, tn - t, y, f, ynew, fnew, tq, yq);
+                    if (j == K) for (int i = 0; i < 6; i++) yq[i] = ynew[i];
+                    double Rr[9], pbb[3]; fm.pose(b, tq, pbb, nullptr, Rr);
+                    double dd[3] = {yq[0]-pbb[0], yq[1]-pbb[1], yq[2]-pbb[2]};
+                    double pq[3]; matTvec(Rr, dd, pq);
+                    double s, hit[3];
+                    if (P->segment_hit(pp, pq, &s, hit)) {
+                        fate = b == 0 ? IMPACT_PRIMARY : IMPACT_SECONDARY;
+                        tf = tp + s * (tq - tp);
+                        for (int i = 0; i < 3; i++) site[i] = hit[i];
+                        break;
+                    }
+                    tp = tq; pp[0] = pq[0]; pp[1] = pq[1]; pp[2] = pq[2];
+                }
+                if (!ins) break;   // the fine pass only when the end point is inside
+            }
+            if (fate == ALIVE && ins) {
+                // inside but no crossing found (should not happen): impact at the end point
+                fate = b == 0 ? IMPACT_PRIMARY : IMPACT_SECONDARY;
+                tf = tn;
+                double Rr[9], pbb[3]; fm.pose(b, tn, pbb, nullptr, Rr);
+                double dd[3] = {ynew[0]-pbb[0], ynew[1]-pbb[1], ynew[2]-pbb[2]};
+                matTvec(Rr, dd, site);
+            }
+        }
+        // escape
+        if (fate == ALIVE && norm3(ynew) > ic.r_escape) {
+            double a = t, bb = tn;
+            for (int it = 0; it < 60; it++) {
+                double m = 0.5 * (a + bb), yq[6];
+                herm(t, tn - t, y, f, ynew, fnew, m, yq);
+                if (norm3(yq) > ic.r_escape) bb = m; else a = m;
+            }
+            fate = ESCAPE; tf = bb;
+        }
+        out.n_steps++;
+        if (fate != ALIVE) {
+            double yq[6];
+            if (dir * (tf - tn) >= 0.) { for (int i = 0; i < 6; i++) yq[i] = ynew[i]; tf = tn; }
+            else herm(t, tn - t, y, f, ynew, fnew, tf, yq);
+            if (dir * (tf - t) > 0.) { out.t.push_back(tf); out.y.insert(out.y.end(), yq, yq + 6); }
+            else { out.t.back() = tf; }
+            out.fate = fate; out.fate_t = tf;
+            for (int i = 0; i < 3; i++) out.site[i] = site[i];
+            if (fate == ESCAPE) out.site[0] = out.site[1] = out.site[2] = std::nan("");
+            break;
+        }
+        t = tn;
+        for (int i = 0; i < 6; i++) { y[i] = ynew[i]; f[i] = fnew[i]; }
+        out.t.push_back(t);
+        out.y.insert(out.y.end(), y, y + 6);
+        double fac = err > 0. ? std::min(4., std::max(0.2, 0.9 * std::pow(err, -1./8.))) : 4.;
+        if (!last) h = std::min(ic.hmax, std::fabs(hs) * fac);
+    }
+    if (out.fate == ALIVE) {
+        out.fate_t = t;
+        out.site[0] = out.site[1] = out.site[2] = std::nan("");
+    } else if (out.fate == FAILED) {
+        out.fate_t = t;
+        out.site[0] = out.site[1] = out.site[2] = std::nan("");
+    }
+    out.n_eval = nev;
+#ifdef _OPENMP
+    out.cpu_s = omp_get_wtime() - w0;
+#endif
+}
+}  // namespace
+
+std::vector<ParticleOut> integrate_particles(const ForceModel& fm,
+        const std::vector<double>& t0, const std::vector<double>& y0,
+        const std::vector<double>& t1, const std::vector<double>& cram,
+        const IntegConfig& ic) {
+    size_t n = t0.size();
+    if (y0.size() != 6*n || t1.size() != n || cram.size() != n)
+        throw std::invalid_argument("integrate_particles: sizes of t0 (n), y0 (n x 6), t1 (n), cram (n) disagree");
+    double lo = fm.tmin(), hi = fm.tmax();
+    for (size_t i = 0; i < n; i++) {
+        if (std::min(t0[i], t1[i]) < lo || std::max(t0[i], t1[i]) > hi) throw std::invalid_argument("integrate_particles: particle span outside the tabulated binary/Sun span");
+    }
+    std::vector<ParticleOut> out(n);
+#ifdef _OPENMP
+    if (ic.threads > 0) omp_set_num_threads(ic.threads);
+#endif
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (long i = 0; i < (long)n; i++)
+        integrate_one(fm, t0[i], &y0[6*i], t1[i], cram[i], ic, out[i]);
+    return out;
+}
+
+std::vector<ParticleOut> integrate_particles_span(const ForceModel& fm,
+        const std::vector<double>& t0, const std::vector<double>& y0,
+        const std::vector<double>& tstart, const std::vector<double>& tend,
+        const std::vector<double>& cram, const IntegConfig& ic) {
+    size_t n = t0.size();
+    if (y0.size() != 6*n || tstart.size() != n || tend.size() != n || cram.size() != n)
+        throw std::invalid_argument("integrate_particles_span: sizes of t0, y0 (n x 6), tstart, tend, cram disagree");
+    double lo = fm.tmin(), hi = fm.tmax();
+    for (size_t i = 0; i < n; i++) {
+        if (!(tstart[i] <= t0[i] && t0[i] <= tend[i])) throw std::invalid_argument("integrate_particles_span: need tstart <= t0 <= tend");
+        if (tstart[i] < lo || tend[i] > hi) throw std::invalid_argument("integrate_particles_span: particle span outside the tabulated binary/Sun span");
+    }
+    std::vector<ParticleOut> out(n);
+#ifdef _OPENMP
+    if (ic.threads > 0) omp_set_num_threads(ic.threads);
+#endif
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (long i = 0; i < (long)n; i++) {
+        ParticleOut bw, fw;
+        integrate_one(fm, t0[i], &y0[6*i], tstart[i], cram[i], ic, bw);
+        ParticleOut& o = out[i];
+        o.origin = bw.fate; o.origin_t = bw.fate_t;
+        for (int k = 0; k < 3; k++) o.origin_site[k] = bw.site[k];
+        // backward samples, reversed (the shared start sample once)
+        size_t nb = bw.t.size();
+        for (size_t j = nb; j-- > 0;) { o.t.push_back(bw.t[j]); o.y.insert(o.y.end(), &bw.y[6*j], &bw.y[6*j] + 6); }
+        if (bw.fate == FAILED) {                // starts inside a body: nothing forward either
+            o.fate = FAILED; o.fate_t = t0[i];
+            o.site[0] = o.site[1] = o.site[2] = std::nan("");
+        } else {
+            integrate_one(fm, t0[i], &y0[6*i], tend[i], cram[i], ic, fw);
+            o.t.insert(o.t.end(), fw.t.begin() + 1, fw.t.end());
+            o.y.insert(o.y.end(), fw.y.begin() + 6, fw.y.end());
+            o.fate = fw.fate; o.fate_t = fw.fate_t;
+            for (int k = 0; k < 3; k++) o.site[k] = fw.site[k];
+        }
+        o.n_steps = bw.n_steps + fw.n_steps; o.n_reject = bw.n_reject + fw.n_reject;
+        o.n_eval = bw.n_eval + fw.n_eval; o.cpu_s = bw.cpu_s + fw.cpu_s;
+    }
+    return out;
+}
+
+}  // namespace f2bp

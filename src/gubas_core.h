@@ -17,6 +17,24 @@
 using namespace arma;
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Precomputed term tables for the mutual potential (fast path).  The expansion of
+// Hou 2016 is a fixed sum of monomials in e (unit separation), the primary's inertia
+// integrals and the rotated secondary's; these tables list its non-zero terms once,
+// so an evaluation is a few thousand multiply-adds instead of nested loops of pow().
+// ─────────────────────────────────────────────────────────────────────────────
+struct PotTerm { double c; int n, ex, ey, ez, ia, ib; };      // c * e^(ex,ey,ez) * TA[ia] * TBp[ib] / R^(n+1)
+struct RotTerm { double mult; int dst, src; unsigned char E[9]; };   // TBp[dst] += mult * prod C_k^E_k * TB[src]
+struct FastPotential {
+    int m = 0, q = 0;
+    std::vector<PotTerm> pot;
+    std::vector<RotTerm> rot;
+};
+void build_fast_potential(int m, mat* t, sp_mat* a, sp_mat* b, const cube& TA, const cube& TB, FastPotential* F);
+// U, dU/dr (A frame, 3x1) and dU/dC (3x3, C = B->A) at separation r (A frame, 3x1); also fills TBp
+void fast_mutual(const FastPotential& F, double G, const mat& C, const mat& r,
+                 const cube& TA, const cube& TB, cube* TBp, mat* du_dr, mat* duC, double* U);
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Internal parameter struct — holds pointers to all computed system parameters.
 // Populated by run_simulation() before calling an integrator.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -75,6 +93,7 @@ struct parameters {
     mat*         tt_1;
     mat*         tt_2;
     mat*         tt_orbit;
+    const FastPotential* fast = nullptr;   // non-null: use the precomputed tables
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -86,6 +105,7 @@ struct SimConfig {
 
     // Mutual potential and inertia integral expansion orders
     int gravity_order = 2;
+    int fast_potential = 1;   // 1: precomputed term tables for the mutual potential; 0: the original loops
     int order_a       = 2;   // primary
     int order_b       = 2;   // secondary
 
@@ -113,6 +133,7 @@ struct SimConfig {
     double dt  = 1.0;        // fixed time step (s)
     double tol = 1e-10;      // adaptive tolerance
     double out_freq = 0.0;   // output cadence (s); 0 = every step
+    int    exact_out = 0;    // RK87 only: 1 = land steps exactly on the out_freq grid
 
     // Perturbation toggles and parameters
     int flyby_toggle = 0;

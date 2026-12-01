@@ -60,15 +60,19 @@ class RK87(Integrator):
     ----------
     tol : float
         Relative error tolerance.  Default: 1e-10.
+    out_dt : float, optional
+        Output on an exact time grid every ``out_dt`` seconds (steps are shortened to
+        land on it; the free step size is kept).  Default: None (every accepted step).
     """
 
     flag = 3
 
-    def __init__(self, tol: float = 1e-10):
+    def __init__(self, tol: float = 1e-10, out_dt=None):
         self.tol = float(tol)
+        self.out_dt = None if out_dt is None else float(out_dt)
 
     def __repr__(self):
-        return f"RK87(tol={self.tol})"
+        return f"RK87(tol={self.tol}, out_dt={self.out_dt})"
 
 
 class ABM(Integrator):

@@ -308,6 +308,8 @@ class Simulation:
 
         cfg.G             = self._G_km
         cfg.gravity_order = self._gravity_order
+        # precomputed term tables for the mutual potential (same sums, ~100x faster)
+        cfg.fast_potential = int(getattr(self, "fast_potential", True))
 
         primary, secondary = self._bodies
 
@@ -375,7 +377,12 @@ class Simulation:
                 )
             cfg.dt       = 1.0   # unused by adaptive integrator
             cfg.tol      = integrator.tol
-            cfg.out_freq = 0.0   # 0 = every accepted step
+            out_dt = getattr(integrator, "out_dt", None)
+            if out_dt:
+                cfg.out_freq  = out_dt   # exact output grid
+                cfg.exact_out = 1
+            else:
+                cfg.out_freq = 0.0   # 0 = every accepted step
 
         # Perturbation defaults (all off)
         cfg.flyby_toggle = 0

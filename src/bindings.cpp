@@ -9,12 +9,234 @@
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>      // std::vector, std::string, std::array
+#include <pybind11/numpy.h>
 #include "gubas_core.h"
+#include "particles.h"
 
 namespace py = pybind11;
 
+using darr = py::array_t<double, py::array::c_style | py::array::forcecast>;
+using iarr = py::array_t<int, py::array::c_style | py::array::forcecast>;
+static std::vector<double> tovec(const darr& a) { return std::vector<double>(a.data(), a.data() + a.size()); }
+static std::vector<int> tovec_i(const iarr& a) { return std::vector<int>(a.data(), a.data() + a.size()); }
+static void need_cols(const darr& a, int c, const char* name) {
+    if (a.ndim() != 2 || a.shape(1) != c) throw std::invalid_argument(std::string(name) + " must be (n, " + std::to_string(c) + ")");
+}
+
+static void bind_particles(py::module_& m) {
+    using namespace f2bp;
+    py::class_<Polyhedron>(m, "Polyhedron",
+        "Constant-density polyhedron gravity (Werner & Scheeres 1997) and mesh intersection.\n"
+        "Units km, km^3/s^2. Vertices (nv,3), facets (nf,3) 0-based, counter-clockwise from outside.")
+        .def(py::init([](darr V, iarr F, double GM) {
+            need_cols(V, 3, "vertices");
+            if (F.ndim() != 2 || F.shape(1) != 3) throw std::invalid_argument("facets must be (nf, 3)");
+            return Polyhedron(tovec(V), tovec_i(F), GM);
+        }), py::arg("vertices"), py::arg("facets"), py::arg("GM"))
+        .def_property_readonly("GM", &Polyhedron::GM)
+        .def_property_readonly("volume", &Polyhedron::volume)
+        .def_property_readonly("rmax", &Polyhedron::rmax)
+        .def_property_readonly("n_vertices", &Polyhedron::nv)
+        .def_property_readonly("n_facets", &Polyhedron::nf)
+        .def_property_readonly("n_edges", &Polyhedron::ne)
+        .def("field", [](const Polyhedron& P, darr pts) {
+            need_cols(pts, 3, "points");
+            ssize_t n = pts.shape(0);
+            darr U(n), A({n, (ssize_t)3}), W(n);
+            const double* p = pts.data();
+            double *u = U.mutable_data(), *a = A.mutable_data(), *w = W.mutable_data();
+            {
+                py::gil_scoped_release rel;
+                #pragma omp parallel for schedule(dynamic, 16)
+                for (ssize_t i = 0; i < n; i++) P.field(p + 3*i, u + i, a + 3*i, w + i);
+            }
+            return py::make_tuple(U, A, W);
+        }, py::arg("points"), "(U, acc, omega) at body-frame points (n,3): potential (km^2/s^2, positive), acceleration (km/s^2), solid-angle sum (4 pi inside)")
+        .def("segment_hit", [](const Polyhedron& P, darr p0, darr p1) {
+            need_cols(p0, 3, "p0"); need_cols(p1, 3, "p1");
+            ssize_t n = p0.shape(0);
+            darr S(n), H({n, (ssize_t)3});
+            double *s = S.mutable_data(), *h = H.mutable_data();
+            for (ssize_t i = 0; i < n; i++) {
+                if (!P.segment_hit(p0.data() + 3*i, p1.data() + 3*i, s + i, h + 3*i)) {
+                    s[i] = std::nan(""); h[3*i] = h[3*i+1] = h[3*i+2] = std::nan("");
+                }
+            }
+            return py::make_tuple(S, H);
+        }, py::arg("p0"), py::arg("p1"), "first intersection of segments p0->p1: (fraction s or NaN, point)")
+        .def("ray_hit", [](const Polyhedron& P, darr p, darr d) {
+            need_cols(p, 3, "p"); need_cols(d, 3, "d");
+            ssize_t n = p.shape(0);
+            py::array_t<bool> out(n);
+            bool* o = out.mutable_data();
+            for (ssize_t i = 0; i < n; i++) o[i] = P.ray_hit(p.data() + 3*i, d.data() + 3*i, 1e-9);
+            return out;
+        }, py::arg("p"), py::arg("d"));
+
+    py::class_<SphHarm>(m, "SphHarm",
+        "Exterior spherical-harmonic gravity, unnormalised coefficients (Montenbruck & Gill 2000): "
+        "U = GM/R sum (C_nm V_nm + S_nm W_nm), C and S indexed n(n+1)/2+m.")
+        .def(py::init([](int N, double R, double GM, darr C, darr S) {
+            return SphHarm(N, R, GM, tovec(C), tovec(S));
+        }), py::arg("degree"), py::arg("R"), py::arg("GM"), py::arg("C"), py::arg("S"))
+        .def_property_readonly("degree", &SphHarm::degree)
+        .def_property_readonly("R", &SphHarm::R)
+        .def_property_readonly("GM", &SphHarm::GM)
+        .def_property_readonly("C", [](const SphHarm& H) { return py::array_t<double>(H.C().size(), H.C().data()); })
+        .def_property_readonly("S", [](const SphHarm& H) { return py::array_t<double>(H.S().size(), H.S().data()); })
+        .def("field", [](const SphHarm& H, darr pts) {
+            need_cols(pts, 3, "points");
+            ssize_t n = pts.shape(0);
+            darr U(n), A({n, (ssize_t)3});
+            for (ssize_t i = 0; i < n; i++) H.field(pts.data() + 3*i, U.mutable_data() + i, A.mutable_data() + 3*i);
+            return py::make_tuple(U, A);
+        }, py::arg("points"))
+        .def_static("basis", [](int N, double R, darr pts) {
+            need_cols(pts, 3, "points");
+            ssize_t n = pts.shape(0), nc = SphHarm::ncoef(N);
+            darr B({n, 2 * nc});
+            for (ssize_t i = 0; i < n; i++) SphHarm::basis(N, R, pts.data() + 3*i, B.mutable_data() + 2*nc*i);
+            return B;
+        }, py::arg("degree"), py::arg("R"), py::arg("points"), "(n, 2*ncoef): [V_nm..., W_nm...] at each point");
+
+    py::class_<HermiteTable>(m, "HermiteTable",
+        "Tabulated trajectory: cubic Hermite in position/velocity; optional attitude as quaternions "
+        "(scalar first, body->inertial) with body-frame angular velocities.")
+        .def(py::init([](darr t, darr pos, darr vel, py::object q, py::object w) {
+            need_cols(pos, 3, "pos"); need_cols(vel, 3, "vel");
+            std::vector<double> qv, wv;
+            if (!q.is_none()) { darr qa = q.cast<darr>(); need_cols(qa, 4, "q"); qv = tovec(qa); }
+            if (!w.is_none()) { darr wa = w.cast<darr>(); need_cols(wa, 3, "w"); wv = tovec(wa); }
+            return HermiteTable(tovec(t), tovec(pos), tovec(vel), qv, wv);
+        }), py::arg("t"), py::arg("pos"), py::arg("vel"), py::arg("q") = py::none(), py::arg("w") = py::none())
+        .def_property_readonly("t0", &HermiteTable::t0)
+        .def_property_readonly("t1", &HermiteTable::t1)
+        .def("eval", [](const HermiteTable& T, darr t) {
+            ssize_t n = t.size();
+            darr P({n, (ssize_t)3}), V({n, (ssize_t)3}), R({n, (ssize_t)3, (ssize_t)3});
+            for (ssize_t i = 0; i < n; i++)
+                T.eval(t.data()[i], P.mutable_data() + 3*i, V.mutable_data() + 3*i,
+                       T.has_attitude() ? R.mutable_data() + 9*i : nullptr);
+            if (!T.has_attitude()) return py::object(py::make_tuple(P, V, py::none()));
+            return py::object(py::make_tuple(P, V, R));
+        }, py::arg("t"));
+
+    py::class_<ForceConfig>(m, "ForceConfig")
+        .def(py::init<>())
+        .def_readwrite("primary", &ForceConfig::primary)
+        .def_readwrite("secondary", &ForceConfig::secondary)
+        .def_readwrite("sun_tide", &ForceConfig::sun_tide)
+        .def_readwrite("srp", &ForceConfig::srp)
+        .def_readwrite("eclipse", &ForceConfig::eclipse)
+        .def_readwrite("GM_sun", &ForceConfig::GM_sun)
+        .def_readwrite("P_srp_1au", &ForceConfig::P_srp_1au)
+        .def_readwrite("au_km", &ForceConfig::au_km);
+
+    py::class_<ForceModel>(m, "ForceModel")
+        .def(py::init<const Polyhedron*, const Polyhedron*, const HermiteTable*, const HermiteTable*,
+                      const HermiteTable*, ForceConfig>(),
+             py::arg("primary"), py::arg("secondary"), py::arg("primary_traj"), py::arg("secondary_traj"),
+             py::arg("sun"), py::arg("cfg"),
+             py::keep_alive<1, 2>(), py::keep_alive<1, 3>(), py::keep_alive<1, 4>(),
+             py::keep_alive<1, 5>(), py::keep_alive<1, 6>())
+        .def("set_exterior", &ForceModel::set_exterior, py::arg("body"), py::arg("expansion"), py::arg("r_in"),
+             py::arg("r_out"), py::keep_alive<1, 3>(),
+             "Body 0/1's gravity: polyhedron inside r_in, the expansion outside r_out (km from its centre), "
+             "C2 blend between; expansion=None for the exact polyhedron everywhere")
+        .def_property_readonly("tmin", &ForceModel::tmin)
+        .def_property_readonly("tmax", &ForceModel::tmax)
+        .def("accel", [](const ForceModel& fm, darr t, darr r, darr cram) {
+            need_cols(r, 3, "r");
+            ssize_t n = r.shape(0);
+            if (t.size() != n || cram.size() != n) throw std::invalid_argument("t, r, cram sizes");
+            darr A({n, (ssize_t)3}), OA(n), OB(n);
+            py::array_t<int> S(n);
+            for (ssize_t i = 0; i < n; i++) {
+                int sh;
+                fm.accel(t.data()[i], r.data() + 3*i, cram.data()[i], A.mutable_data() + 3*i,
+                         OA.mutable_data() + i, OB.mutable_data() + i, &sh);
+                S.mutable_data()[i] = sh;
+            }
+            return py::make_tuple(A, OA, OB, S);
+        }, py::arg("t"), py::arg("r"), py::arg("cram"),
+        "(acc km/s^2, omega_primary, omega_secondary, shadow 0/1/2) at inertial points");
+
+    py::class_<IntegConfig>(m, "IntegConfig")
+        .def(py::init<>())
+        .def_readwrite("rtol", &IntegConfig::rtol)
+        .def_readwrite("atol_pos", &IntegConfig::atol_pos)
+        .def_readwrite("atol_vel", &IntegConfig::atol_vel)
+        .def_readwrite("hmax", &IntegConfig::hmax)
+        .def_readwrite("hmin", &IntegConfig::hmin)
+        .def_readwrite("herm_tol", &IntegConfig::herm_tol)
+        .def_readwrite("r_escape", &IntegConfig::r_escape)
+        .def_readwrite("sub_dt", &IntegConfig::sub_dt)
+        .def_readwrite("max_steps", &IntegConfig::max_steps)
+        .def_readwrite("threads", &IntegConfig::threads);
+
+    auto pack = [](std::vector<ParticleOut>& res) {
+        ssize_t n = (ssize_t)res.size(), N = 0;
+        for (auto& r : res) N += (ssize_t)r.t.size();
+        py::array_t<long long> off(n + 1);
+        py::array_t<int> fate(n), origin(n);
+        darr fate_t(n), site({n, (ssize_t)3}), origin_t(n), osite({n, (ssize_t)3}), T(N), Y({N, (ssize_t)6}), cpu(n);
+        py::array_t<long long> nst(n), nrej(n), nev(n);
+        ssize_t k = 0;
+        for (ssize_t i = 0; i < n; i++) {
+            auto& r = res[i];
+            off.mutable_data()[i] = k;
+            fate.mutable_data()[i] = r.fate; fate_t.mutable_data()[i] = r.fate_t;
+            origin.mutable_data()[i] = r.origin; origin_t.mutable_data()[i] = r.origin_t;
+            for (int j = 0; j < 3; j++) { site.mutable_data()[3*i+j] = r.site[j]; osite.mutable_data()[3*i+j] = r.origin_site[j]; }
+            nst.mutable_data()[i] = r.n_steps; nrej.mutable_data()[i] = r.n_reject; nev.mutable_data()[i] = r.n_eval;
+            cpu.mutable_data()[i] = r.cpu_s;
+            std::copy(r.t.begin(), r.t.end(), T.mutable_data() + k);
+            std::copy(r.y.begin(), r.y.end(), Y.mutable_data() + 6*k);
+            k += (ssize_t)r.t.size();
+        }
+        off.mutable_data()[n] = k;
+        py::dict d;
+        d["offsets"] = off; d["fate"] = fate; d["fate_et"] = fate_t; d["fate_site"] = site;
+        d["origin"] = origin; d["origin_et"] = origin_t; d["origin_site"] = osite;
+        d["et"] = T; d["state"] = Y; d["n_steps"] = nst; d["n_reject"] = nrej; d["n_eval"] = nev;
+        d["wall_s"] = cpu;
+        return d;
+    };
+
+    m.def("integrate_particles", [pack](const ForceModel& fm, darr t0, darr y0, darr t1, darr cram,
+                                        const IntegConfig& ic) {
+        need_cols(y0, 6, "y0");
+        std::vector<ParticleOut> res;
+        {
+            std::vector<double> a = tovec(t0), b = tovec(y0), c = tovec(t1), d = tovec(cram);
+            py::gil_scoped_release rel;
+            res = integrate_particles(fm, a, b, c, d, ic);
+        }
+        return pack(res);
+    }, py::arg("force_model"), py::arg("t0"), py::arg("y0"), py::arg("t1"), py::arg("cram"), py::arg("cfg"),
+    "Integrate test particles from t0 to t1 (backward if t1 < t0; samples then in decreasing time), "
+    "OpenMP over particles. Returns a dict of arrays; fate codes 0 alive, 1 impact_primary, "
+    "2 impact_secondary, 3 escape, 4 failed.");
+
+    m.def("integrate_particles_span", [pack](const ForceModel& fm, darr t0, darr y0, darr tstart, darr tend,
+                                             darr cram, const IntegConfig& ic) {
+        need_cols(y0, 6, "y0");
+        std::vector<ParticleOut> res;
+        {
+            std::vector<double> a = tovec(t0), b = tovec(y0), c = tovec(tstart), e = tovec(tend), d = tovec(cram);
+            py::gil_scoped_release rel;
+            res = integrate_particles_span(fm, a, b, c, e, d, ic);
+        }
+        return pack(res);
+    }, py::arg("force_model"), py::arg("t0"), py::arg("y0"), py::arg("tstart"), py::arg("tend"), py::arg("cram"), py::arg("cfg"),
+    "Integrate each particle from its state at t0 backward to tstart and forward to tend; samples increase in "
+    "time. 'origin' is the backward end's code (0 reached tstart, 1/2 launched from the primary/secondary, "
+    "3 came from beyond r_escape, 4 failed), 'fate' the forward end's.");
+}
+
 PYBIND11_MODULE(_core, m) {
     m.doc() = "F2BPtoolkit C++ extension — Full Two-Body Problem integrator";
+    bind_particles(m);
 
     // ── SimConfig ─────────────────────────────────────────────────────────────
     py::class_<SimConfig>(m, "SimConfig",
@@ -26,6 +248,7 @@ PYBIND11_MODULE(_core, m) {
         // Gravity / expansion orders
         .def_readwrite("G",             &SimConfig::G)
         .def_readwrite("gravity_order", &SimConfig::gravity_order)
+        .def_readwrite("fast_potential", &SimConfig::fast_potential)
         .def_readwrite("order_a",       &SimConfig::order_a)
         .def_readwrite("order_b",       &SimConfig::order_b)
 
@@ -58,6 +281,7 @@ PYBIND11_MODULE(_core, m) {
         .def_readwrite("dt",         &SimConfig::dt)
         .def_readwrite("tol",        &SimConfig::tol)
         .def_readwrite("out_freq",   &SimConfig::out_freq)
+        .def_readwrite("exact_out",  &SimConfig::exact_out)
 
         // Perturbation toggles
         .def_readwrite("flyby_toggle", &SimConfig::flyby_toggle)
