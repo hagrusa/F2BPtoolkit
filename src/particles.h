@@ -5,13 +5,16 @@
 // origin at the binary barycentre.  Attitudes R map body-fixed vectors to N.
 //
 // Pieces:
-//   Polyhedron        constant-density polyhedron gravity (Werner & Scheeres 1997),
-//                     segment/ray intersection with the mesh (Moller-Trumbore).
+//   CollisionMesh     a closed triangle mesh with a uniform-grid index: exact segment / ray
+//                     intersection (Moller-Trumbore) and point-inside (ray parity), no gravity tables.
+//   Polyhedron        constant-density polyhedron gravity (Werner & Scheeres 1997); owns a
+//                     CollisionMesh of its own facets for the intersection queries.
 //   HermiteTable      a tabulated trajectory: positions + velocities (cubic Hermite),
 //                     optionally attitudes as quaternions + body angular velocities
 //                     (quaternion cubic Hermite, renormalised).
 //   ForceModel        polyhedron gravity of the primary and secondary at their
-//                     interpolated poses + solar tide + SRP cannonball with eclipses.
+//                     interpolated poses + solar tide + SRP cannonball with eclipses;
+//                     optionally a separate (finer) CollisionMesh per body for impacts.
 //   integrate_particles  Prince-Dormand RK8(7)13M per particle, OpenMP over particles,
 //                     with impact / escape detection and dense-enough output.
 
@@ -21,6 +24,54 @@
 #include <algorithm>
 
 namespace f2bp {
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// A closed, outward-oriented triangle mesh (body frame, km) for intersection queries only.
+// The facets are binned in a uniform 3-D grid over the bounding box (CSR cell lists, ~4 cells
+// per facet); segments and rays walk the cells they cross (Amanatides-Woo) and test only those
+// facets, so a segment near but outside the surface costs a few empty cells. Any closed mesh
+// works (non-convex, non-star-shaped, several lobes). Queries are const and thread-safe, and
+// return exactly what the *_brute versions (every facet, Moller-Trumbore) return.
+class CollisionMesh {
+public:
+    CollisionMesh() {}
+    // V: nv x 3 (km), F: nf x 3 (0-based, counter-clockwise from outside). check: verify the mesh
+    // is closed, consistently oriented and of positive volume (throws std::invalid_argument).
+    CollisionMesh(const std::vector<double>& V, const std::vector<int>& F, bool check = true);
+
+    // First intersection of segment p0->p1 with the surface: true, the fraction s in [0,1] and
+    // the point.
+    bool segment_hit(const double p0[3], const double p1[3], double* s, double hit[3]) const;
+    // Does the ray from p along d (unit; t in units of |d|) hit the surface at t > tmin (tmin >= 0)?
+    bool ray_hit(const double p[3], const double d[3], double tmin) const;
+    // Is p inside the solid? Parity of the surface crossings of a ray (another direction is
+    // tried if one passes through an edge or vertex); undefined for p on the surface.
+    bool inside(const double p[3]) const;
+
+    bool segment_hit_brute(const double p0[3], const double p1[3], double* s, double hit[3]) const;
+    bool ray_hit_brute(const double p[3], const double d[3], double tmin) const;
+    bool inside_brute(const double p[3]) const;
+
+    const CollisionMesh& collision_mesh() const { return *this; }
+    double rmax() const { return rmax_; }
+    double volume() const { return volume_; }
+    int nv() const { return nv_; }
+    int nf() const { return nf_; }
+    size_t ncells() const { return (size_t)n_[0] * n_[1] * n_[2]; }
+    size_t index_bytes() const { return cell_start_.size() * 4 + cell_tri_.size() * 4; }
+
+private:
+    template <class Fn> void walk(const double p[3], const double d[3], double ta, double tb, Fn&& f) const;
+    int parity(const double p[3], const double d[3], bool brute) const;
+    int nv_ = 0, nf_ = 0;
+    double rmax_ = 0., volume_ = 0.;
+    std::vector<double> V_;
+    std::vector<int> F_;
+    int n_[3] = {1, 1, 1};
+    double lo_[3] = {0., 0., 0.}, cs_[3] = {1., 1., 1.};         // grid origin and cell size per axis
+    std::vector<unsigned> cell_start_, cell_tri_;                 // CSR: facets of cell c
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 class Polyhedron {
@@ -34,13 +85,12 @@ public:
     // U -> GM/r far away; acceleration = grad U), acceleration a (km/s^2), and the
     // sum of the facets' signed solid angles (4 pi inside, 0 outside, 2 pi on a face).
     void field(const double p[3], double* U, double a[3], double* omega) const;
-    bool inside(const double p[3]) const;
-
-    // First intersection of segment p0->p1 with the surface.  Returns true and the
-    // fraction s in [0,1] and the point, when it hits.
-    bool segment_hit(const double p0[3], const double p1[3], double* s, double hit[3]) const;
-    // Does the ray from p along unit direction d hit the surface (t > tmin)?
-    bool ray_hit(const double p[3], const double d[3], double tmin) const;
+    // Intersection queries, through the facets' CollisionMesh (see there); inside() is the
+    // exact ray-parity test (the solid-angle sum of field() is the same answer, but costs O(nf)).
+    bool inside(const double p[3]) const { return cm_.inside(p); }
+    bool segment_hit(const double p0[3], const double p1[3], double* s, double hit[3]) const { return cm_.segment_hit(p0, p1, s, hit); }
+    bool ray_hit(const double p[3], const double d[3], double tmin) const { return cm_.ray_hit(p, d, tmin); }
+    const CollisionMesh& collision_mesh() const { return cm_; }
 
     double GM() const { return GM_; }
     double volume() const { return volume_; }
@@ -58,6 +108,7 @@ private:
     std::vector<int>    E_;      // ne*2 edge vertex indices
     std::vector<double> Ed_;     // ne*6 edge dyads n_A n_A^e^T + n_B n_B^e^T (symmetric part)
     std::vector<double> Ee_;     // ne edge lengths
+    CollisionMesh cm_;           // the facets, indexed
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -129,13 +180,22 @@ public:
     // solid angle sums inside A and B (to flag a point inside a body) and the shadow flag.
     void accel(double t, const double r[3], double cram, double a[3],
                double* omegaA, double* omegaB, int* shadow) const;
+    // Impacts, launches, the starts-inside check and eclipses use body k's collision mesh: the
+    // one set here, else the gravity polyhedron's own facets (nullptr resets). Gravity is
+    // always the polyhedron's, so a particle may be inside one mesh and outside the other.
+    void set_collision(int k, const CollisionMesh* m) { C_[k] = m; }
+    bool has_collision(int k) const { return C_[k] != nullptr; }
+    const CollisionMesh* collision(int k) const { return C_[k] ? C_[k] : (body(k) ? &body(k)->collision_mesh() : nullptr); }
+    // Is the inertial point r inside body k at t (its collision mesh; om = the gravity
+    // polyhedron's solid-angle sum there, used when no separate collision mesh is set)?
+    bool inside(int k, double t, const double r[3], double om) const;
     // Pose of body k (0 = primary, 1 = secondary) at t.
     void pose(int k, double t, double pos[3], double vel[3], double R[9]) const;
     const Polyhedron* body(int k) const { return k == 0 ? A_ : B_; }
     // Body k's gravity: the polyhedron inside r_in (km, body-centred), the exterior expansion
     // outside r_out, and a C2 blend (smootherstep in r) of the two in between, so the
     // integrator sees no discontinuity. Collisions, eclipses and the inside test always use
-    // the mesh. sh = nullptr: exact polyhedron everywhere.
+    // the mesh (the collision mesh). sh = nullptr: exact polyhedron everywhere.
     void set_exterior(int k, const SphHarm* sh, double r_in, double r_out) {
         ext_[k] = sh; rin_[k] = r_in; rout_[k] = std::max(r_out, r_in);
     }
@@ -147,6 +207,7 @@ private:
     const Polyhedron *A_, *B_;
     const HermiteTable *binA_, *binB_, *sun_;
     ForceConfig cfg_;
+    const CollisionMesh* C_[2] = {nullptr, nullptr};
     const SphHarm* ext_[2] = {nullptr, nullptr};
     double rin_[2] = {0., 0.}, rout_[2] = {0., 0.};
 };

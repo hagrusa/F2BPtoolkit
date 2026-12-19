@@ -23,10 +23,87 @@ static void need_cols(const darr& a, int c, const char* name) {
     if (a.ndim() != 2 || a.shape(1) != c) throw std::invalid_argument(std::string(name) + " must be (n, " + std::to_string(c) + ")");
 }
 
+// segment_hit / ray_hit / inside (indexed and brute force), shared by Polyhedron and CollisionMesh
+template <class T>
+static void bind_queries(py::class_<T>& c) {
+    c.def("segment_hit", [](const T& P, darr p0, darr p1) {
+        need_cols(p0, 3, "p0"); need_cols(p1, 3, "p1");
+        ssize_t n = p0.shape(0);
+        darr S(n), H({n, (ssize_t)3});
+        double *s = S.mutable_data(), *h = H.mutable_data();
+        for (ssize_t i = 0; i < n; i++) {
+            if (!P.segment_hit(p0.data() + 3*i, p1.data() + 3*i, s + i, h + 3*i)) {
+                s[i] = std::nan(""); h[3*i] = h[3*i+1] = h[3*i+2] = std::nan("");
+            }
+        }
+        return py::make_tuple(S, H);
+    }, py::arg("p0"), py::arg("p1"), "first intersection of segments p0->p1 (n,3), through the grid index: (fraction s or NaN, point)")
+    .def("segment_hit_brute", [](const T& P, darr p0, darr p1) {
+        need_cols(p0, 3, "p0"); need_cols(p1, 3, "p1");
+        ssize_t n = p0.shape(0);
+        darr S(n), H({n, (ssize_t)3});
+        double *s = S.mutable_data(), *h = H.mutable_data();
+        for (ssize_t i = 0; i < n; i++) {
+            if (!P.collision_mesh().segment_hit_brute(p0.data() + 3*i, p1.data() + 3*i, s + i, h + 3*i)) {
+                s[i] = std::nan(""); h[3*i] = h[3*i+1] = h[3*i+2] = std::nan("");
+            }
+        }
+        return py::make_tuple(S, H);
+    }, py::arg("p0"), py::arg("p1"), "segment_hit testing every facet (for checking the index)")
+    .def("ray_hit", [](const T& P, darr p, darr d) {
+        need_cols(p, 3, "p"); need_cols(d, 3, "d");
+        ssize_t n = p.shape(0);
+        py::array_t<bool> out(n);
+        bool* o = out.mutable_data();
+        for (ssize_t i = 0; i < n; i++) o[i] = P.ray_hit(p.data() + 3*i, d.data() + 3*i, 1e-9);
+        return out;
+    }, py::arg("p"), py::arg("d"), "does the ray from p (n,3) along unit d (n,3) hit the surface (t > 1e-9)?")
+    .def("ray_hit_brute", [](const T& P, darr p, darr d) {
+        need_cols(p, 3, "p"); need_cols(d, 3, "d");
+        ssize_t n = p.shape(0);
+        py::array_t<bool> out(n);
+        bool* o = out.mutable_data();
+        for (ssize_t i = 0; i < n; i++) o[i] = P.collision_mesh().ray_hit_brute(p.data() + 3*i, d.data() + 3*i, 1e-9);
+        return out;
+    }, py::arg("p"), py::arg("d"), "ray_hit testing every facet")
+    .def("inside", [](const T& P, darr pts) {
+        need_cols(pts, 3, "points");
+        ssize_t n = pts.shape(0);
+        py::array_t<bool> out(n);
+        for (ssize_t i = 0; i < n; i++) out.mutable_data()[i] = P.inside(pts.data() + 3*i);
+        return out;
+    }, py::arg("points"), "is each body-frame point (n,3) inside? Exact ray parity through the grid index")
+    .def("inside_brute", [](const T& P, darr pts) {
+        need_cols(pts, 3, "points");
+        ssize_t n = pts.shape(0);
+        py::array_t<bool> out(n);
+        for (ssize_t i = 0; i < n; i++) out.mutable_data()[i] = P.collision_mesh().inside_brute(pts.data() + 3*i);
+        return out;
+    }, py::arg("points"), "inside testing every facet");
+}
+
 static void bind_particles(py::module_& m) {
     using namespace f2bp;
-    py::class_<Polyhedron>(m, "Polyhedron",
-        "Constant-density polyhedron gravity (Werner & Scheeres 1997) and mesh intersection.\n"
+    py::class_<CollisionMesh> cmesh(m, "CollisionMesh",
+        "A closed triangle mesh (km, body frame) for impact detection only: no gravity tables, so it stays cheap for "
+        "millions of facets. Uniform-grid index built at construction; segment_hit / ray_hit / inside give exactly "
+        "the brute-force answers. Vertices (nv,3), facets (nf,3) 0-based, counter-clockwise from outside; checked "
+        "closed, consistently oriented, positive volume.");
+    cmesh.def(py::init([](darr V, iarr F, bool check) {
+            need_cols(V, 3, "vertices");
+            if (F.ndim() != 2 || F.shape(1) != 3) throw std::invalid_argument("facets must be (nf, 3)");
+            return CollisionMesh(tovec(V), tovec_i(F), check);
+        }), py::arg("vertices"), py::arg("facets"), py::arg("check") = true)
+        .def_property_readonly("volume", &CollisionMesh::volume)
+        .def_property_readonly("rmax", &CollisionMesh::rmax)
+        .def_property_readonly("n_vertices", &CollisionMesh::nv)
+        .def_property_readonly("n_facets", &CollisionMesh::nf)
+        .def_property_readonly("n_cells", &CollisionMesh::ncells)
+        .def_property_readonly("index_bytes", &CollisionMesh::index_bytes);
+    bind_queries<CollisionMesh>(cmesh);
+
+    auto poly = py::class_<Polyhedron>(m, "Polyhedron",
+        "Constant-density polyhedron gravity (Werner & Scheeres 1997) and mesh intersection (grid-indexed, see CollisionMesh).\n"
         "Units km, km^3/s^2. Vertices (nv,3), facets (nf,3) 0-based, counter-clockwise from outside.")
         .def(py::init([](darr V, iarr F, double GM) {
             need_cols(V, 3, "vertices");
@@ -39,6 +116,7 @@ static void bind_particles(py::module_& m) {
         .def_property_readonly("n_vertices", &Polyhedron::nv)
         .def_property_readonly("n_facets", &Polyhedron::nf)
         .def_property_readonly("n_edges", &Polyhedron::ne)
+        .def_property_readonly("collision_mesh", &Polyhedron::collision_mesh, py::return_value_policy::reference_internal)
         .def("field", [](const Polyhedron& P, darr pts) {
             need_cols(pts, 3, "points");
             ssize_t n = pts.shape(0);
@@ -51,27 +129,8 @@ static void bind_particles(py::module_& m) {
                 for (ssize_t i = 0; i < n; i++) P.field(p + 3*i, u + i, a + 3*i, w + i);
             }
             return py::make_tuple(U, A, W);
-        }, py::arg("points"), "(U, acc, omega) at body-frame points (n,3): potential (km^2/s^2, positive), acceleration (km/s^2), solid-angle sum (4 pi inside)")
-        .def("segment_hit", [](const Polyhedron& P, darr p0, darr p1) {
-            need_cols(p0, 3, "p0"); need_cols(p1, 3, "p1");
-            ssize_t n = p0.shape(0);
-            darr S(n), H({n, (ssize_t)3});
-            double *s = S.mutable_data(), *h = H.mutable_data();
-            for (ssize_t i = 0; i < n; i++) {
-                if (!P.segment_hit(p0.data() + 3*i, p1.data() + 3*i, s + i, h + 3*i)) {
-                    s[i] = std::nan(""); h[3*i] = h[3*i+1] = h[3*i+2] = std::nan("");
-                }
-            }
-            return py::make_tuple(S, H);
-        }, py::arg("p0"), py::arg("p1"), "first intersection of segments p0->p1: (fraction s or NaN, point)")
-        .def("ray_hit", [](const Polyhedron& P, darr p, darr d) {
-            need_cols(p, 3, "p"); need_cols(d, 3, "d");
-            ssize_t n = p.shape(0);
-            py::array_t<bool> out(n);
-            bool* o = out.mutable_data();
-            for (ssize_t i = 0; i < n; i++) o[i] = P.ray_hit(p.data() + 3*i, d.data() + 3*i, 1e-9);
-            return out;
-        }, py::arg("p"), py::arg("d"));
+        }, py::arg("points"), "(U, acc, omega) at body-frame points (n,3): potential (km^2/s^2, positive), acceleration (km/s^2), solid-angle sum (4 pi inside)");
+    bind_queries(poly);
 
     py::class_<SphHarm>(m, "SphHarm",
         "Exterior spherical-harmonic gravity, unnormalised coefficients (Montenbruck & Gill 2000): "
@@ -143,6 +202,16 @@ static void bind_particles(py::module_& m) {
              py::arg("r_out"), py::keep_alive<1, 3>(),
              "Body 0/1's gravity: polyhedron inside r_in, the expansion outside r_out (km from its centre), "
              "C2 blend between; expansion=None for the exact polyhedron everywhere")
+        .def("set_collision", [](ForceModel& fm, int body, const CollisionMesh* m) {
+            if (body < 0 || body > 1) throw std::invalid_argument("body must be 0 or 1");
+            fm.set_collision(body, m);
+        }, py::arg("body"), py::arg("mesh"), py::keep_alive<1, 3>(),
+        "Body 0/1's impacts, launch sites, starts-inside check and eclipses use this CollisionMesh (None: the "
+        "gravity polyhedron's own facets). Gravity stays on the polyhedron.")
+        .def("set_collision", [](ForceModel& fm, int body, const Polyhedron* p) {
+            if (body < 0 || body > 1) throw std::invalid_argument("body must be 0 or 1");
+            fm.set_collision(body, p ? &p->collision_mesh() : nullptr);
+        }, py::arg("body"), py::arg("mesh"), py::keep_alive<1, 3>())
         .def_property_readonly("tmin", &ForceModel::tmin)
         .def_property_readonly("tmax", &ForceModel::tmax)
         .def("accel", [](const ForceModel& fm, darr t, darr r, darr cram) {

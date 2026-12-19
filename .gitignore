@@ -39,3 +39,7 @@ output_sun/
 
 # macOS
 .DS_Store
+
+# Local build/scratch
+_install*/
+_scratch/

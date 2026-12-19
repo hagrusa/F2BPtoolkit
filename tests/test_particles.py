@@ -495,3 +495,213 @@ def test_far_field_switch_radius_and_blend_are_settable_per_body():
     assert f2.exterior[0][2] == pytest.approx(1.04 * f2.exterior[0][1])
     with pytest.raises(ValueError):
         tp.ParticleField(bt, Vs[0], Vs[1], None, fc, k=0.9)
+
+
+# ── grid-indexed mesh intersection, separate collision mesh ───────────────────
+
+def horseshoe(subdiv=4, kappa=2.4):
+    """A closed, strongly non-convex, non-star-shaped mesh: an elongated ellipsoid bent into a C
+    (overhangs seen from any interior point); the bend is orientation preserving."""
+    V, F = icosphere(subdiv, 1.0, (1.0, 0.22, 0.22))
+    rho = 1.0 / kappa
+    th = kappa * V[:, 0]
+    W = np.stack([(rho + V[:, 2]) * np.sin(th), -V[:, 1], rho - (rho + V[:, 2]) * np.cos(th)], 1)
+    return W, F
+
+
+def bumpy_radius(u, amp=0.12):
+    return 1.0 + amp * np.sin(3 * u[:, 0] + 1) * np.cos(2 * u[:, 1]) + 0.5 * amp * np.cos(4 * u[:, 2] + u[:, 0])
+
+
+def bumpy(subdiv, amp=0.12):
+    V, F = icosphere(subdiv, 1.0)
+    return V * bumpy_radius(V, amp)[:, None], F
+
+
+def _query_set(V, F, rng, n=600):
+    """Random segments/rays/points: far, near and grazing the surface, starting on it, inside."""
+    lo, hi = V.min(0), V.max(0)
+    ext = hi - lo
+    tri = V[F]
+    cen = tri.mean(1)
+    nrm = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    nrm /= np.linalg.norm(nrm, axis=1)[:, None]
+    pick = rng.integers(len(F), size=n)
+    unif = lambda m: lo - 0.3 * ext + rng.random((m, 3)) * 1.6 * ext
+    h = np.linalg.norm(ext) * 1e-3
+    surf = cen[pick] + nrm[pick] * rng.choice([1e-9, 1e-4, 1e-2], size=(n, 1)) * np.linalg.norm(ext)
+    tang = np.cross(nrm[pick], rng.normal(size=(n, 3)))
+    tang /= np.linalg.norm(tang, axis=1)[:, None]
+    p0 = np.concatenate([unif(n), surf, cen[pick], surf, cen[pick] - 0.05 * np.linalg.norm(ext) * nrm[pick]])
+    p1 = np.concatenate([unif(n),
+                         surf + tang * rng.random((n, 1)) * 0.3 * np.linalg.norm(ext),         # grazing
+                         unif(n),                                                              # from a facet centre
+                         surf - nrm[pick] * 0.02 * np.linalg.norm(ext),                        # short, into the surface
+                         cen[pick] - 0.07 * np.linalg.norm(ext) * nrm[pick] + tang * h])       # fully inside (mostly)
+    pts = np.concatenate([unif(2 * n), surf, surf - 2 * (surf - cen[pick]), cen[pick] - 1e-5 * nrm[pick], cen[pick] + 1e-5 * nrm[pick]])
+    d = rng.normal(size=(2 * n, 3)); d /= np.linalg.norm(d, axis=1)[:, None]
+    pr = np.concatenate([unif(n), surf])
+    return p0, p1, pts, pr, d
+
+
+@pytest.mark.parametrize("shape", ["sphere", "bumpy", "horseshoe", "cube"])
+def test_indexed_intersections_equal_brute_force(shape):
+    V, F = {"sphere": lambda: icosphere(3, 1.0), "bumpy": lambda: bumpy(4), "horseshoe": horseshoe, "cube": lambda: cube(2.0)}[shape]()
+    C = core.CollisionMesh(V, F)                     # checks closed + outward
+    P = core.Polyhedron(V, F, 1.0)
+    assert C.n_facets == len(F) and C.rmax == pytest.approx(np.linalg.norm(V, axis=1).max())
+    rng = np.random.default_rng(7)
+    p0, p1, pts, pr, d = _query_set(V, F, rng)
+    nhit = 0
+    for M in (C, P):
+        s, hit = M.segment_hit(p0, p1)
+        sb, hb = M.segment_hit_brute(p0, p1)
+        np.testing.assert_array_equal(s, sb)
+        np.testing.assert_array_equal(hit, hb)
+        nhit = np.isfinite(s).sum()
+        assert 0.1 * len(s) < nhit < 0.95 * len(s)                      # both outcomes well covered
+        r, rb = M.ray_hit(pr, d[:len(pr)]), M.ray_hit_brute(pr, d[:len(pr)])
+        assert np.array_equal(r, rb) and 0 < r.sum() < len(r)
+        ins, insb = M.inside(pts), M.inside_brute(pts)
+        assert np.array_equal(ins, insb) and 0.05 < ins.mean() < 0.8
+    # the exact point-in-solid test agrees with the solid-angle sum of the gravity evaluation
+    om = P.field(pts)[2]
+    assert np.array_equal(C.inside(pts), om > 2 * np.pi)
+    # mesh closed: a ray from far outside crosses an even number of facets, so a segment through the
+    # whole body from outside to outside hits, and from deep inside always exits
+    ctr = pts[C.inside(pts)][:50]
+    far = ctr + 10 * np.linalg.norm(V.max(0) - V.min(0)) * (d[:len(ctr)])
+    assert np.isfinite(C.segment_hit(ctr, far)[0]).all()
+
+
+def test_collision_mesh_rejects_bad_meshes_and_scales():
+    V, F = icosphere(2, 1.0)
+    with pytest.raises(ValueError):
+        core.CollisionMesh(V, F[:, ::-1].copy())
+    with pytest.raises(ValueError):
+        core.CollisionMesh(V, F[:-1])
+    V, F = icosphere(5, 1.0)                                       # 20k facets: the index is a few cells per facet
+    C = core.CollisionMesh(V, F)
+    assert C.n_cells >= 2 * len(F) and C.index_bytes < 100 * len(F)
+
+
+def _fm(P, T, C=None):
+    cfg = tp.force_config(secondary=False, sun_tide=False, srp=False)
+    fm = core.ForceModel(P, None, T, None, None, cfg)
+    if C is not None:
+        fm.set_collision(0, C)
+    return fm
+
+
+def _static_table(span=4e5):
+    t = np.array([0.0, span])
+    return core.HermiteTable(t, np.zeros((2, 3)), np.zeros((2, 3)), np.array([[1.0, 0, 0, 0]] * 2), np.zeros((2, 3)))
+
+
+def _same_results(a, b):
+    assert np.array_equal(a["fate"], b["fate"])
+    for k in ("fate_et", "fate_site", "offsets", "et", "state"):
+        np.testing.assert_array_equal(a[k], b[k])
+
+
+@pytest.mark.parametrize("which", ["collision_mesh", "polyhedron"])
+def test_collision_mesh_equal_to_gravity_mesh_changes_nothing(which):
+    GM = 3.5e-8
+    V, F = bumpy(3, 0.1)
+    V = V * 0.4
+    P = core.Polyhedron(V, F, GM)
+    T = _static_table()
+    C = core.CollisionMesh(V, F) if which == "collision_mesh" else P
+    rng = np.random.default_rng(3)
+    u = rng.normal(size=(8, 3)); u /= np.linalg.norm(u, axis=1)[:, None]
+    y0 = np.concatenate([np.c_[1.5 * u[:5], np.zeros((5, 3))],                         # infall from rest
+                         np.c_[0.8 * u[5:7], 0.8 * np.sqrt(GM / 0.8) * np.cross(u[5:7], [0, 0, 1])],   # low orbits
+                         [[0.1, 0.05, 0.0, 0, 0, 0]]])                                 # starts inside
+    cfg = tp.integ_config(r_escape=100.0)
+    a = core.integrate_particles(_fm(P, T), np.zeros(8), y0, np.full(8, 3e5), np.zeros(8), cfg)
+    b = core.integrate_particles(_fm(P, T, C), np.zeros(8), y0, np.full(8, 3e5), np.zeros(8), cfg)
+    _same_results(a, b)
+    assert a["fate"][-1] == 4 and (a["fate"][:5] == 1).all()
+    a = core.integrate_particles_span(_fm(P, T), np.full(8, 1e5), y0, np.zeros(8), np.full(8, 3e5), np.zeros(8), cfg)
+    b = core.integrate_particles_span(_fm(P, T, C), np.full(8, 1e5), y0, np.zeros(8), np.full(8, 3e5), np.zeros(8), cfg)
+    _same_results(a, b)
+    np.testing.assert_array_equal(a["origin_site"], b["origin_site"])
+
+
+def test_fine_collision_mesh_with_decimated_gravity_mesh():
+    GM, s = 3.5e-8, 0.4
+    Vf, Ff = bumpy(5, 0.15)
+    Vc, Fc = bumpy(2, 0.15)                              # the same body, 64x fewer facets
+    Vf, Vc = Vf * s, Vc * s * 1.01                      # (a decimated mesh, volume-corrected: it pokes out of the fine surface in places, inside it in others)
+    G = core.Polyhedron(Vc, Fc, GM)
+    Cf = core.CollisionMesh(Vf, Ff)
+    T = _static_table()
+    rng = np.random.default_rng(5)
+    u = rng.normal(size=(12, 3)); u /= np.linalg.norm(u, axis=1)[:, None]
+    y0 = np.c_[1.6 * u, np.zeros((12, 3))]
+    cfg = tp.integ_config(r_escape=100.0)
+    coarse = core.integrate_particles(_fm(G, T), np.zeros(12), y0, np.full(12, 3.5e5), np.zeros(12), cfg)
+    fine = core.integrate_particles(_fm(G, T, Cf), np.zeros(12), y0, np.full(12, 3.5e5), np.zeros(12), cfg)
+    assert (coarse["fate"] == 1).all() and (fine["fate"] == 1).all()
+    for sites, on_fine in ((fine["fate_site"], True), (coarse["fate_site"], False)):
+        eps = 2e-6
+        inner, outer = Cf.inside(sites * (1 - eps)), Cf.inside(sites * (1 + eps))
+        ok = inner & ~outer
+        assert ok.all() if on_fine else not ok.all()                 # fine impacts sit on the fine surface
+    # nothing else changed: the same gravity (same flight, until the surfaces differ)
+    assert np.abs(fine["fate_et"] - coarse["fate_et"]).max() > 1.0
+    # starting between the two surfaces
+    # a point inside the fine mesh but outside the coarse one, and one inside the coarse but outside the fine
+    cand = rng.normal(size=(20000, 3)); cand /= np.linalg.norm(cand, axis=1)[:, None]
+    cand = cand * rng.uniform(0.6, 1.3, size=(20000, 1)) * s
+    in_f, in_c = Cf.inside(cand), G.inside(cand)
+    a_pt, b_pt = cand[in_f & ~in_c][0], cand[in_c & ~in_f][0]
+    y = np.array([np.r_[a_pt, 0, 0, 0], np.r_[b_pt, 0, 0, 0]])
+    assert np.isfinite(G.field(y[:, :3])[1]).all() and (G.field(y[:, :3])[2][1] > 2 * np.pi)
+    d0 = core.integrate_particles(_fm(G, T), np.zeros(2), y, np.full(2, 1e4), np.zeros(2), cfg)
+    d1 = core.integrate_particles(_fm(G, T, Cf), np.zeros(2), y, np.full(2, 1e4), np.zeros(2), cfg)
+    # default: both judged by the gravity mesh; with the collision mesh: by the fine one
+    assert d0["fate"][0] != 4 and d0["fate"][1] == 4
+    assert d1["fate"][0] == 4 and d1["fate"][1] != 4
+    # outside the fine mesh but inside the gravity mesh: finite interior gravity, no NaN, flies until it meets the fine surface
+    k = slice(d1["offsets"][1], d1["offsets"][2])
+    assert np.isfinite(d1["state"][k]).all() and d1["fate_et"][1] > 0
+    assert d1["fate"][1] in (0, 1)
+
+
+def test_collision_mesh_for_eclipses_and_python_api():
+    V, F = icosphere(3, 1.0)
+    G = core.Polyhedron(V, F, 1e-30)
+    C = core.CollisionMesh(0.5 * V, F)
+    au = 149597870.7
+    rs = np.array([1.1 * au, 0, 0])
+    S = core.HermiteTable(np.array([0.0, 3e5]), np.tile(rs, (2, 1)), np.zeros((2, 3)))
+    T = _static_table(3e5)
+    pts = np.array([[-0.6, 0.7, 0.0], [-0.6, 0.0, 0.0], [-2.0, 0.0, 0.0]])
+    out = []
+    for coll in (None, C):
+        fm = core.ForceModel(G, None, T, None, S, tp.force_config(secondary=False))
+        if coll is not None:
+            fm.set_collision(0, coll)
+        out.append(fm.accel(np.zeros(3), pts, np.full(3, 0.01))[3])
+    assert list(out[0]) == [1, 1, 1] and list(out[1]) == [0, 1, 1]      # the shadow is the collision mesh's
+    # ParticleField(collision=...)
+    sim, res = small_binary(order=2, t_final=3600.0)
+    bt = tp.BinaryTrajectory.from_results(res, et0=1000.0)
+    Vs = [icosphere(2, 1.0, ax)[0] for ax in [(0.4, 0.38, 0.34), (0.09, 0.07, 0.06)]]
+    Fs = icosphere(2, 1.0)[1]
+    Ps = [core.Polyhedron(v, Fs, 1.0e-9) for v in Vs]
+    Vfine, Ffine = icosphere(4, 1.0, (0.44, 0.418, 0.374))              # 10% bigger than the gravity mesh
+    cm = core.CollisionMesh(Vfine, Ffine)
+    f = tp.ParticleField(bt, Ps[0], Ps[1], None, tp.force_config(sun_tide=False, srp=False), gravity="exact",
+                         collision={0: cm, 1: None})
+    assert f.collision == {0: cm}
+    f0 = tp.ParticleField(bt, Ps[0], Ps[1], None, tp.force_config(sun_tide=False, srp=False), gravity="exact")
+    y0 = np.array([[0.42, 0, 0, 0, 0, 0]])     # outside the gravity mesh (0.4), inside the collision mesh (0.44)
+    et0 = bt.et[0]
+    assert f0.integrate(et0, y0, et0 + 600.0, 0.0)["fate"][0] != "failed"
+    assert f.integrate(et0, y0, et0 + 600.0, 0.0)["fate"][0] == "failed"
+    with pytest.raises(ValueError):
+        tp.ParticleField(bt, Ps[0], None, None, tp.force_config(sun_tide=False, srp=False), gravity="exact", collision={1: cm})
+    with pytest.raises(ValueError):
+        tp.ParticleField(bt, Ps[0], Ps[1], None, tp.force_config(sun_tide=False, srp=False), gravity="exact", collision={2: cm})

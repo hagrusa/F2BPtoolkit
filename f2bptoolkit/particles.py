@@ -11,9 +11,13 @@ the C++ core (:func:`integrate_particles`).  Forces on a particle:
   relative to the barycentre from a tabulated ephemeris (:class:`SunEphemeris`);
 * solar radiation pressure, cannonball: ``C_r A/m * P_1au * (1 au/d)^2`` away from the Sun
   (``P_1au`` = 1361 W m^-2 / c), switched off when the ray from the particle to the
-  Sun's centre hits either polyhedron (a point Sun: umbra only, no penumbra).
+  Sun's centre hits either body (a point Sun: umbra only, no penumbra).
 
-Fates: the trajectory between accepted steps is swept against both meshes in their
+Gravity always comes from the polyhedra; impacts, launch sites, the starts-inside check and
+the eclipses use each body's collision mesh, which is its gravity mesh unless a (typically
+finer) one is given with ``ParticleField(..., collision=...)``.
+
+Fates: the trajectory between accepted steps is swept against both collision meshes in their
 body frames (sub-chords of the cubic Hermite interpolant, ``sub_dt`` long), so impacts
 are found with the impact time and body-fixed site; ``escape`` when the distance from the
 barycentre exceeds ``r_escape``.  Every accepted step is a sample; a step is only
@@ -304,10 +308,19 @@ class ParticleField:
         The bodies' meshes in their body frames (the frames of ``primary_R`` / ``secondary_R``).
     sun : SunEphemeris or None
     force : _core.ForceConfig (see :func:`force_config`)
+    collision : {0: mesh, 1: mesh} or None
+        Optional per-body collision meshes (``_core.CollisionMesh`` or ``_core.Polyhedron``; a
+        missing key or None keeps that body's gravity mesh), in the same body frame as the gravity
+        mesh.  Gravity stays on ``primary`` / ``secondary``; impacts, launches, the starts-inside
+        check and eclipses use the collision mesh.  A particle can be inside one mesh and outside
+        the other: inside the collision mesh at the start it FAILS, inside only the gravity mesh it
+        flies on in the polyhedron's (finite, smooth) interior field until it meets the collision
+        surface.  Use a coarse gravity mesh with a fine collision mesh (``_core.CollisionMesh``
+        holds no gravity tables, so millions of facets are fine).
     """
 
     def __init__(self, binary, primary, secondary, sun=None, force=None, gravity="hybrid", exterior=None,
-                 k=2.0, tol=1e-8, blend=0.04):
+                 k=2.0, tol=1e-8, blend=0.04, collision=None):
         """``gravity``: "hybrid" (default) — each body's exact polyhedron inside the switch radius
         r_in = k * rmax of its centre (rmax: the body's bounding radius), an exterior
         spherical-harmonic expansion fitted to the same polyhedron (error <= tol on the switch
@@ -324,6 +337,16 @@ class ParticleField:
         self._A, self._B = binary.tables(self.t_ref)
         self._S = sun.table(self.t_ref) if sun is not None else None
         self.model = _core.ForceModel(primary, secondary, self._A, self._B, self._S, self.force)
+        self.collision = {}
+        for b, M in dict(collision or {}).items():
+            if b not in (0, 1):
+                raise ValueError("collision keys must be 0 (primary) and 1 (secondary)")
+            if M is None:
+                continue
+            if (primary, secondary)[b] is None:
+                raise ValueError(f"collision mesh given for body {b}, which has no gravity mesh")
+            self.model.set_collision(b, M)
+            self.collision[b] = M
         if gravity not in ("hybrid", "exact"):
             raise ValueError("gravity must be 'hybrid' or 'exact'")
         self.gravity = gravity
@@ -350,8 +373,9 @@ class ParticleField:
                 self.model.set_exterior(int(b), sh, float(r_in), float(r_out))
 
     def accel(self, et, r, cr_am=0.0):
-        """Acceleration (km/s^2) at inertial points r (n,3); also the solid-angle sums and the
-        shadow flag (0 lit, 1 primary's shadow, 2 secondary's)."""
+        """Acceleration (km/s^2) at inertial points r (n,3); also the solid-angle sums (of the
+        gravity meshes: 4 pi inside, 0 outside) and the shadow flag (0 lit, 1 primary's shadow, 2
+        secondary's; cast by the collision meshes)."""
         r = np.atleast_2d(np.asarray(r, dtype=float))
         et = np.broadcast_to(np.asarray(et, dtype=float), (len(r),)) - self.t_ref
         cram = np.broadcast_to(np.asarray(cr_am, dtype=float), (len(r),))

@@ -39,6 +39,264 @@ static inline void symvec(const double* S, const double* x, double* y) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// CollisionMesh
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Moller-Trumbore; returns the ray parameter t (in units of |d|) or -1.
+static inline double tri_hit(const double* o, const double* d, const double* v0, const double* v1, const double* v2) {
+    double e1[3] = {v1[0]-v0[0], v1[1]-v0[1], v1[2]-v0[2]};
+    double e2[3] = {v2[0]-v0[0], v2[1]-v0[1], v2[2]-v0[2]};
+    double pv[3]; cross3(d, e2, pv);
+    double det = dot3(e1, pv);
+    if (std::fabs(det) < 1e-300) return -1.;
+    double inv = 1. / det;
+    double tv[3] = {o[0]-v0[0], o[1]-v0[1], o[2]-v0[2]};
+    double u = dot3(tv, pv) * inv;
+    if (u < 0. || u > 1.) return -1.;
+    double qv[3]; cross3(tv, e1, qv);
+    double v = dot3(d, qv) * inv;
+    if (v < 0. || u + v > 1.) return -1.;
+    return dot3(e2, qv) * inv;
+}
+
+// Moller-Trumbore for the parity test: also the smallest barycentric coordinate (negative: miss).
+static inline bool tri_cross(const double* o, const double* d, const double* v0, const double* v1, const double* v2,
+                             double* t, double* bmin) {
+    double e1[3] = {v1[0]-v0[0], v1[1]-v0[1], v1[2]-v0[2]};
+    double e2[3] = {v2[0]-v0[0], v2[1]-v0[1], v2[2]-v0[2]};
+    double pv[3]; cross3(d, e2, pv);
+    double det = dot3(e1, pv);
+    if (std::fabs(det) < 1e-300) return false;
+    double inv = 1. / det;
+    double tv[3] = {o[0]-v0[0], o[1]-v0[1], o[2]-v0[2]};
+    double u = dot3(tv, pv) * inv;
+    double qv[3]; cross3(tv, e1, qv);
+    double v = dot3(d, qv) * inv;
+    *bmin = std::min(std::min(u, v), 1. - u - v);
+    *t = dot3(e2, qv) * inv;
+    return true;
+}
+
+CollisionMesh::CollisionMesh(const std::vector<double>& V, const std::vector<int>& F, bool check)
+    : V_(V), F_(F) {
+    if (V.size() % 3 || F.size() % 3) throw std::invalid_argument("CollisionMesh: V and F must be n x 3");
+    nv_ = (int)(V.size() / 3);
+    nf_ = (int)(F.size() / 3);
+    if (nv_ == 0 || nf_ == 0) throw std::invalid_argument("CollisionMesh: empty mesh");
+    for (int i : F) if (i < 0 || i >= nv_) throw std::invalid_argument("CollisionMesh: facet index out of range");
+    double hi[3];
+    for (int k = 0; k < 3; k++) lo_[k] = hi[k] = V_[k];
+    for (int i = 0; i < nv_; i++) {
+        const double* p = &V_[3*i];
+        rmax_ = std::max(rmax_, norm3(p));
+        for (int k = 0; k < 3; k++) { lo_[k] = std::min(lo_[k], p[k]); hi[k] = std::max(hi[k], p[k]); }
+    }
+    double vol6 = 0.;
+    for (int f = 0; f < nf_; f++) {
+        const double *p1 = &V_[3*F_[3*f]], *p2 = &V_[3*F_[3*f+1]], *p3 = &V_[3*F_[3*f+2]];
+        double c[3]; cross3(p2, p3, c);
+        vol6 += dot3(p1, c);
+    }
+    volume_ = vol6 / 6.;
+    if (check) {
+        // closed and consistently oriented: the directed edges (i->j) and their reverses are the same set, each once
+        std::vector<unsigned long long> fw(3 * (size_t)nf_), bw(3 * (size_t)nf_);
+        for (int f = 0; f < nf_; f++) for (int k = 0; k < 3; k++) {
+            unsigned long long i = F_[3*f+k], j = F_[3*f+(k+1)%3];
+            fw[3*(size_t)f+k] = i * nv_ + j; bw[3*(size_t)f+k] = j * nv_ + i;
+        }
+        std::sort(fw.begin(), fw.end()); std::sort(bw.begin(), bw.end());
+        if (fw != bw || std::adjacent_find(fw.begin(), fw.end()) != fw.end())
+            throw std::invalid_argument("CollisionMesh: mesh is not closed and consistently oriented (each edge must be used once in each direction)");
+        if (!(volume_ > 0.)) throw std::invalid_argument("CollisionMesh: non-positive volume (facets must be counter-clockwise seen from outside)");
+    }
+    // grid: ~4 cells per facet (at most 2^25), cubic cells, each axis at least one cell
+    double ext[3], emax = 0.;
+    for (int k = 0; k < 3; k++) { ext[k] = hi[k] - lo_[k]; emax = std::max(emax, ext[k]); }
+    if (!(emax > 0.)) throw std::invalid_argument("CollisionMesh: zero-size mesh");
+    double target = std::min(4. * nf_, 33554432.), vbox = 1.;
+    for (int k = 0; k < 3; k++) vbox *= std::max(ext[k], 1e-3 * emax);
+    double cell = std::cbrt(vbox / std::max(target, 8.));
+    for (int k = 0; k < 3; k++) {
+        n_[k] = std::max(1, std::min(2048, (int)std::ceil(ext[k] / cell)));
+        cs_[k] = std::max(ext[k], 1e-3 * emax) / n_[k];
+        if (ext[k] < 1e-3 * emax) lo_[k] -= 0.5 * (1e-3 * emax - ext[k]);
+    }
+    size_t nc = ncells();
+    cell_start_.assign(nc + 1, 0);
+    auto range = [&](int f, int* i0, int* i1) {                  // cells the facet's bounding box touches
+        const double* p[3] = {&V_[3*F_[3*f]], &V_[3*F_[3*f+1]], &V_[3*F_[3*f+2]]};
+        for (int k = 0; k < 3; k++) {
+            double a = std::min(p[0][k], std::min(p[1][k], p[2][k])) - 1e-6 * cs_[k];
+            double b = std::max(p[0][k], std::max(p[1][k], p[2][k])) + 1e-6 * cs_[k];
+            i0[k] = std::max(0, std::min(n_[k] - 1, (int)std::floor((a - lo_[k]) / cs_[k])));
+            i1[k] = std::max(0, std::min(n_[k] - 1, (int)std::floor((b - lo_[k]) / cs_[k])));
+        }
+    };
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) {
+            for (size_t c = 0; c < nc; c++) cell_start_[c+1] += cell_start_[c];
+            cell_tri_.resize(cell_start_[nc]);
+        }
+        std::vector<unsigned> pos;
+        if (pass == 1) pos.assign(cell_start_.begin(), cell_start_.end() - 1);
+        for (int f = 0; f < nf_; f++) {
+            int i0[3], i1[3]; range(f, i0, i1);
+            for (int z = i0[2]; z <= i1[2]; z++) for (int y = i0[1]; y <= i1[1]; y++) for (int x = i0[0]; x <= i1[0]; x++) {
+                size_t c = ((size_t)z * n_[1] + y) * n_[0] + x;
+                if (pass == 0) cell_start_[c+1]++; else cell_tri_[pos[c]++] = (unsigned)f;
+            }
+        }
+    }
+}
+
+// Calls f(cell, t_exit) for the grid cells along p + t d, t in [ta, tb], in order, until f returns true.
+// The facets are binned with a margin, so the cells visited cover the line even with round-off.
+template <class Fn>
+void CollisionMesh::walk(const double p[3], const double d[3], double ta, double tb, Fn&& f) const {
+    for (int k = 0; k < 3; k++) {
+        double a = lo_[k], b = lo_[k] + n_[k] * cs_[k];
+        if (d[k] == 0.) { if (p[k] < a || p[k] > b) return; continue; }
+        double t1 = (a - p[k]) / d[k], t2 = (b - p[k]) / d[k];
+        if (t1 > t2) std::swap(t1, t2);
+        ta = std::max(ta, t1); tb = std::min(tb, t2);
+    }
+    if (!(ta <= tb)) return;
+    int i[3], step[3];
+    double tmax[3], tdel[3];
+    for (int k = 0; k < 3; k++) {
+        double x = p[k] + ta * d[k];
+        i[k] = std::max(0, std::min(n_[k] - 1, (int)std::floor((x - lo_[k]) / cs_[k])));
+        if (d[k] > 0.)      { step[k] = 1;  tmax[k] = (lo_[k] + (i[k] + 1) * cs_[k] - p[k]) / d[k]; tdel[k] = cs_[k] / d[k]; }
+        else if (d[k] < 0.) { step[k] = -1; tmax[k] = (lo_[k] + i[k] * cs_[k] - p[k]) / d[k];       tdel[k] = -cs_[k] / d[k]; }
+        else                { step[k] = 0;  tmax[k] = tdel[k] = std::numeric_limits<double>::infinity(); }
+    }
+    for (;;) {
+        int ax = tmax[0] < tmax[1] ? (tmax[0] < tmax[2] ? 0 : 2) : (tmax[1] < tmax[2] ? 1 : 2);
+        double tex = tmax[ax];
+        if (f(((size_t)i[2] * n_[1] + i[1]) * n_[0] + i[0], tex)) return;
+        if (tex >= tb) return;
+        i[ax] += step[ax];
+        if (i[ax] < 0 || i[ax] >= n_[ax]) return;
+        tmax[ax] += tdel[ax];
+    }
+}
+
+bool CollisionMesh::segment_hit(const double p0[3], const double p1[3], double* s, double hit[3]) const {
+    double d[3] = {p1[0]-p0[0], p1[1]-p0[1], p1[2]-p0[2]};
+    double best = 2.;
+    walk(p0, d, 0., 1., [&](size_t c, double tex) {
+        for (unsigned j = cell_start_[c]; j < cell_start_[c+1]; j++) {
+            const int* f = &F_[3*(size_t)cell_tri_[j]];
+            double t = tri_hit(p0, d, &V_[3*f[0]], &V_[3*f[1]], &V_[3*f[2]]);
+            if (t >= 0. && t <= 1. && t < best) best = t;
+        }
+        return best <= tex;       // a hit inside this cell cannot be beaten by the cells ahead
+    });
+    if (best > 1.) return false;
+    if (s) *s = best;
+    if (hit) for (int k = 0; k < 3; k++) hit[k] = p0[k] + best * d[k];
+    return true;
+}
+
+bool CollisionMesh::ray_hit(const double p[3], const double d[3], double tmin) const {
+    if (tmin < 0.) return ray_hit_brute(p, d, tmin);
+    bool found = false;
+    walk(p, d, 0., std::numeric_limits<double>::infinity(), [&](size_t c, double) {
+        for (unsigned j = cell_start_[c]; j < cell_start_[c+1] && !found; j++) {
+            const int* f = &F_[3*(size_t)cell_tri_[j]];
+            if (tri_hit(p, d, &V_[3*f[0]], &V_[3*f[1]], &V_[3*f[2]]) > tmin) found = true;
+        }
+        return found;
+    });
+    return found;
+}
+
+// Crossings of the surface by the ray p + t d, t > 0: the parity (1 inside), or -1 if a facet
+// is hit within round-off of an edge or vertex, or the point lies on the surface.
+int CollisionMesh::parity(const double p[3], const double d[3], bool brute) const {
+    static thread_local std::vector<unsigned> ids;
+    ids.clear();
+    bool amb = false;
+    const double eps_t = 1e-12 * rmax_;
+    auto test = [&](unsigned f) {
+        const int* v = &F_[3*(size_t)f];
+        double t, b;
+        if (!tri_cross(p, d, &V_[3*v[0]], &V_[3*v[1]], &V_[3*v[2]], &t, &b)) return;
+        if (b < -1e-9 || t < -eps_t) return;
+        if (b <= 1e-9 || t <= eps_t) { amb = true; return; }
+        ids.push_back(f);
+    };
+    if (brute) for (int f = 0; f < nf_; f++) test((unsigned)f);
+    else walk(p, d, 0., std::numeric_limits<double>::infinity(), [&](size_t c, double) {
+        for (unsigned j = cell_start_[c]; j < cell_start_[c+1]; j++) test(cell_tri_[j]);
+        return false;
+    });
+    if (amb) return -1;
+    std::sort(ids.begin(), ids.end());                 // a facet spanning cells is met once per cell
+    return (int)(std::unique(ids.begin(), ids.end()) - ids.begin()) & 1;
+}
+
+static const double PARITY_DIRS[4][3] = {{0.371390676, 0.557086015, 0.742781353}, {-0.532198, 0.231247, 0.815403},
+                                         {0.668403, -0.713581, 0.208215}, {-0.296149, -0.388602, -0.872581}};
+
+bool CollisionMesh::inside(const double p[3]) const {
+    int r = 0;
+    for (int k = 0; k < 4; k++) {
+        double d[3]; double n = norm3(PARITY_DIRS[k]);
+        for (int i = 0; i < 3; i++) d[i] = PARITY_DIRS[k][i] / n;
+        r = parity(p, d, false);
+        if (r >= 0) break;
+    }
+    return r == 1;
+}
+
+bool CollisionMesh::inside_brute(const double p[3]) const {
+    int r = 0;
+    for (int k = 0; k < 4; k++) {
+        double d[3]; double n = norm3(PARITY_DIRS[k]);
+        for (int i = 0; i < 3; i++) d[i] = PARITY_DIRS[k][i] / n;
+        r = parity(p, d, true);
+        if (r >= 0) break;
+    }
+    return r == 1;
+}
+
+bool CollisionMesh::segment_hit_brute(const double p0[3], const double p1[3], double* s, double hit[3]) const {
+    double d[3] = {p1[0]-p0[0], p1[1]-p0[1], p1[2]-p0[2]};
+    // bounding sphere: closest point of the segment to the origin
+    double dd = dot3(d, d);
+    double tc = dd > 0. ? std::min(1., std::max(0., -dot3(p0, d) / dd)) : 0.;
+    double c[3] = {p0[0]+tc*d[0], p0[1]+tc*d[1], p0[2]+tc*d[2]};
+    if (norm3(c) > rmax_ * (1. + 1e-9)) return false;
+    double best = 2.;
+    for (int f = 0; f < nf_; f++) {
+        double t = tri_hit(p0, d, &V_[3*F_[3*f]], &V_[3*F_[3*f+1]], &V_[3*F_[3*f+2]]);
+        if (t >= 0. && t <= 1. && t < best) best = t;
+    }
+    if (best > 1.) return false;
+    if (s) *s = best;
+    if (hit) for (int k = 0; k < 3; k++) hit[k] = p0[k] + best * d[k];
+    return true;
+}
+
+bool CollisionMesh::ray_hit_brute(const double p[3], const double d[3], double tmin) const {
+    double tc = -dot3(p, d);
+    double pp = dot3(p, p);
+    double r2 = rmax_ * rmax_ * (1. + 1e-9);
+    if (pp > r2) {
+        if (tc <= 0.) return false;                 // body behind the ray origin
+        if (pp - tc * tc > r2) return false;        // ray misses the bounding sphere
+    }
+    for (int f = 0; f < nf_; f++) {
+        double t = tri_hit(p, d, &V_[3*F_[3*f]], &V_[3*F_[3*f+1]], &V_[3*F_[3*f+2]]);
+        if (t > tmin) return true;
+    }
+    return false;
+}
+
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Polyhedron
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -130,6 +388,7 @@ Polyhedron::Polyhedron(const std::vector<double>& V, const std::vector<int>& F, 
     }
     rmax_ = 0.;
     for (int i = 0; i < nv_; i++) rmax_ = std::max(rmax_, norm3(&V_[3*i]));
+    cm_ = CollisionMesh(V_, F_, false);
 }
 
 void Polyhedron::field(const double p[3], double* U, double a[3], double* omega) const {
@@ -167,61 +426,6 @@ void Polyhedron::field(const double p[3], double* U, double a[3], double* omega)
     if (U) *U = 0.5 * Gsig_ * (ue - uf);
     if (a) for (int k = 0; k < 3; k++) a[k] = Gsig_ * (-ae[k] + af[k]);
     if (omega) *omega = om;
-}
-
-bool Polyhedron::inside(const double p[3]) const {
-    double om; field(p, nullptr, nullptr, &om);
-    return om > 2. * M_PI;
-}
-
-// Moller-Trumbore; returns the ray parameter t (in units of |d|) or -1.
-static inline double tri_hit(const double* o, const double* d, const double* v0, const double* v1, const double* v2) {
-    double e1[3] = {v1[0]-v0[0], v1[1]-v0[1], v1[2]-v0[2]};
-    double e2[3] = {v2[0]-v0[0], v2[1]-v0[1], v2[2]-v0[2]};
-    double pv[3]; cross3(d, e2, pv);
-    double det = dot3(e1, pv);
-    if (std::fabs(det) < 1e-300) return -1.;
-    double inv = 1. / det;
-    double tv[3] = {o[0]-v0[0], o[1]-v0[1], o[2]-v0[2]};
-    double u = dot3(tv, pv) * inv;
-    if (u < 0. || u > 1.) return -1.;
-    double qv[3]; cross3(tv, e1, qv);
-    double v = dot3(d, qv) * inv;
-    if (v < 0. || u + v > 1.) return -1.;
-    return dot3(e2, qv) * inv;
-}
-
-bool Polyhedron::segment_hit(const double p0[3], const double p1[3], double* s, double hit[3]) const {
-    double d[3] = {p1[0]-p0[0], p1[1]-p0[1], p1[2]-p0[2]};
-    // bounding sphere: closest point of the segment to the origin
-    double dd = dot3(d, d);
-    double tc = dd > 0. ? std::min(1., std::max(0., -dot3(p0, d) / dd)) : 0.;
-    double c[3] = {p0[0]+tc*d[0], p0[1]+tc*d[1], p0[2]+tc*d[2]};
-    if (norm3(c) > rmax_ * (1. + 1e-9)) return false;
-    double best = 2.;
-    for (int f = 0; f < nf_; f++) {
-        double t = tri_hit(p0, d, &V_[3*F_[3*f]], &V_[3*F_[3*f+1]], &V_[3*F_[3*f+2]]);
-        if (t >= 0. && t <= 1. && t < best) best = t;
-    }
-    if (best > 1.) return false;
-    if (s) *s = best;
-    if (hit) for (int k = 0; k < 3; k++) hit[k] = p0[k] + best * d[k];
-    return true;
-}
-
-bool Polyhedron::ray_hit(const double p[3], const double d[3], double tmin) const {
-    double tc = -dot3(p, d);
-    double pp = dot3(p, p);
-    double r2 = rmax_ * rmax_ * (1. + 1e-9);
-    if (pp > r2) {
-        if (tc <= 0.) return false;                 // body behind the ray origin
-        if (pp - tc * tc > r2) return false;        // ray misses the bounding sphere
-    }
-    for (int f = 0; f < nf_; f++) {
-        double t = tri_hit(p, d, &V_[3*F_[3*f]], &V_[3*F_[3*f+1]], &V_[3*F_[3*f+2]]);
-        if (t > tmin) return true;
-    }
-    return false;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -382,6 +586,17 @@ void ForceModel::pose(int k, double t, double pos[3], double vel[3], double R[9]
     tb->eval(t, pos, vel, R);
 }
 
+bool ForceModel::inside(int k, double t, const double r[3], double om) const {
+    const HermiteTable* tb = k == 0 ? binA_ : binB_;
+    if (!enabled(k) || !body(k) || !tb) return false;
+    if (!C_[k]) return om > 2. * M_PI;
+    double pos[3], R[9];
+    tb->eval(t, pos, nullptr, R);
+    double d[3] = {r[0]-pos[0], r[1]-pos[1], r[2]-pos[2]}, pb[3];
+    matTvec(R, d, pb);
+    return C_[k]->inside(pb);
+}
+
 double ForceModel::tmin() const {
     double t = -std::numeric_limits<double>::infinity();
     if (binA_) t = std::max(t, binA_->t0());
@@ -444,11 +659,11 @@ void ForceModel::accel(double t, const double r[3], double cram, double a[3],
                 for (int k = 0; k < 2 && !shad; k++) {
                     const Polyhedron* P = body(k);
                     const HermiteTable* tb = k == 0 ? binA_ : binB_;
-                    if (!P || !tb) continue;
+                    if (!P || !tb) continue;       // the shadow is cast by the collision mesh
                     if (!have[k]) { tb->eval(t, rb[k], nullptr, Rb[k]); have[k] = true; }
                     double dd[3] = {r[0]-rb[k][0], r[1]-rb[k][1], r[2]-rb[k][2]};
                     double pb[3], ub[3]; matTvec(Rb[k], dd, pb); matTvec(Rb[k], u, ub);
-                    if (P->ray_hit(pb, ub, 1e-9)) shad = k + 1;
+                    if (collision(k)->ray_hit(pb, ub, 1e-9)) shad = k + 1;
                 }
             }
             if (!shad) {
@@ -525,7 +740,7 @@ void integrate_one(const ForceModel& fm, double t0, const double* y0, double t1,
     F(t, y, f, &omA, &omB);
     out.t.push_back(t);
     out.y.insert(out.y.end(), y, y + 6);
-    if (omA > 2.*M_PI || omB > 2.*M_PI) {
+    if (fm.inside(0, t, y, omA) || fm.inside(1, t, y, omB)) {
         out.fate = FAILED; out.fate_t = t;   // starts inside a body
         out.site[0] = out.site[1] = out.site[2] = std::nan("");
         out.n_eval = nev;
@@ -584,6 +799,7 @@ void integrate_one(const ForceModel& fm, double t0, const double* y0, double t1,
         for (int b = 0; b < 2 && fate == ALIVE; b++) {
             const Polyhedron* P = fm.body(b);
             if (!fm.enabled(b) || !P) continue;
+            const CollisionMesh* M = fm.collision(b);
             double pb0[3], vb0[3], pb1[3], vb1[3], R[9];
             fm.pose(b, t, pb0, vb0, R);
             fm.pose(b, tn, pb1, vb1, R);
@@ -591,8 +807,10 @@ void integrate_one(const ForceModel& fm, double t0, const double* y0, double t1,
             for (int i = 0; i < 3; i++) { d0[i] = y[i]-pb0[i]; d1[i] = ynew[i]-pb1[i]; u0[i] = y[3+i]-vb0[i]; u1[i] = ynew[3+i]-vb1[i]; }
             double vmax = 1.2 * std::max(norm3(u0), norm3(u1));
             double dmin = 0.5 * (norm3(d0) + norm3(d1) - vmax * std::fabs(hs));
-            bool ins = (b == 0 ? omA : omB) > 2.*M_PI;
-            if (dmin > P->rmax() * 1.01 + 1e-3 && !ins) continue;
+            bool near = dmin <= M->rmax() * 1.01 + 1e-3;
+            // inside at the step's end: the gravity's solid angle, or the collision mesh's own test
+            bool ins = fm.has_collision(b) ? near && fm.inside(b, tn, ynew, 0.) : (b == 0 ? omA : omB) > 2.*M_PI;
+            if (!near && !ins) continue;
             for (int pass = 0; pass < 2 && fate == ALIVE; pass++) {
                 int K = pass == 0 ? std::max(4, (int)std::ceil(std::fabs(hs) / ic.sub_dt)) : 512;
                 double tp = t, pp[3];
@@ -605,7 +823,7 @@ void integrate_one(const ForceModel& fm, double t0, const double* y0, double t1,
                     double dd[3] = {yq[0]-pbb[0], yq[1]-pbb[1], yq[2]-pbb[2]};
                     double pq[3]; matTvec(Rr, dd, pq);
                     double s, hit[3];
-                    if (P->segment_hit(pp, pq, &s, hit)) {
+                    if (M->segment_hit(pp, pq, &s, hit)) {
                         fate = b == 0 ? IMPACT_PRIMARY : IMPACT_SECONDARY;
                         tf = tp + s * (tq - tp);
                         for (int i = 0; i < 3; i++) site[i] = hit[i];

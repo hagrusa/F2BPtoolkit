@@ -411,6 +411,38 @@ you can pass fits you made earlier with `exterior=`.
 If you want the exact polyhedron everywhere, use `gravity="exact"`. For a ~50k-facet mesh that
 costs about 14 CPU-seconds per particle per simulated day, against about 0.7 for the hybrid.
 
+### Separate collision mesh
+
+Gravity is the expensive part and a coarse mesh is usually good enough for it, but a particle
+that lands on the wrong surface is wrong in a way the gravity isn't. So each body can have a
+separate, finer collision mesh:
+
+```python
+PA_coarse = _core.Polyhedron(V_5k, F_5k, GM_primary_km3_s2)            # gravity
+CA_fine = _core.CollisionMesh(V_500k, F_500k)                          # impacts only
+field = tp.ParticleField(binary, PA_coarse, PB, sun, collision={0: CA_fine})
+```
+
+Gravity always comes from the polyhedra. Impacts and launches (their times and body-fixed sites),
+the "starts inside a body" check and the eclipses use the collision mesh, which defaults to the
+gravity mesh. `collision` takes `{0: mesh, 1: mesh}`, each a `CollisionMesh` or a `Polyhedron` (or
+`None`), in the same body frame as the gravity mesh. A `CollisionMesh` has no gravity tables, so
+millions of facets are fine: building one takes about 1 s and 75 MB of index per 3 million facets,
+against about 4 s and 1 GB for a `Polyhedron`.
+
+Intersections go through a uniform 3-D grid over the bounding box (about four cells per facet),
+walked cell by cell along each segment, so a segment skimming just above the surface tests a few
+facets instead of all of them (about 2 µs against 50 ms at 3 million facets), and the answers are
+exactly those of testing every facet (`segment_hit_brute`, `ray_hit_brute`, `inside_brute`, kept
+for checking). Any closed mesh works, including non-convex ones with overhangs. `inside(points)`
+is the parity of the surface crossings of a ray, not the gravity's solid angle.
+
+The two meshes disagree by about their resolution, so a particle can be inside one and outside
+the other. Inside the collision mesh at the start, it `failed`. Outside the collision mesh but
+inside the gravity mesh, it flies on in the polyhedron's interior field (smooth, finite, and
+continuous with the outside one), and impacts when it reaches the collision surface. `accel`'s
+solid-angle sums refer to the gravity mesh.
+
 ### Faster binary integration
 
 The mutual potential is now evaluated from precomputed tables of its terms, which takes about
@@ -423,7 +455,8 @@ integrator land exactly on an output grid.
 - `field.integrate(et0, state0, et1, cr_am)` integrates in one direction only.
 - `field.accel(et, r, cr_am)` gives the acceleration at arbitrary points.
 - `Polyhedron.field(points)` returns the potential, acceleration and solid angle, and
-  `Polyhedron.segment_hit` / `Polyhedron.ray_hit` intersect lines with the mesh.
+  `Polyhedron.segment_hit` / `Polyhedron.ray_hit` / `Polyhedron.inside` intersect lines and
+  points with the mesh (the same on a `CollisionMesh`).
 - `particles.save_particle_chunk` writes a batch of results to one `.npz`.
 - `mesh.decimate` and `mesh.to_principal` help prepare shape models. Meshes need to be closed,
   with outward-facing, consistently ordered facets, and `Polyhedron` checks this.
@@ -437,6 +470,9 @@ integrator land exactly on an output grid.
 - particles around a uniformly rotating body conserve the Jacobi constant (to < 1e-10);
 - interpolated samples agree with a much denser integration to < 1 cm;
 - impact times and sites, escapes, and impacts falling between steps are found correctly;
+- the grid-indexed intersections and inside test agree exactly with testing every facet, on
+  convex, bumpy and strongly non-convex (C-shaped) meshes, and a separate collision mesh equal to
+  the gravity mesh changes nothing, while a finer one moves the impacts onto its surface;
 - the solar tide, SRP and eclipses match their formulas;
 - integrating backwards retraces the forward path, and launches mirror impacts;
 - the tabulated binary is consistent (barycentre at rest, velocities and angular velocities
