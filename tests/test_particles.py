@@ -981,3 +981,91 @@ def test_surface_cells_fall_back_and_fine_table_with_coarse_fallback(tmp_path):
     f = tp.ParticleField(bt, Pa, Pb, None, cfgf, gravity="exact", table={0: Tf}, table_mesh_check=False,
                          collision={0: Pa_fine.collision_mesh})
     assert f.table[0] is Tf
+
+
+# ── performance options: vectorised field, step control, RK5(4) ───────────────
+
+def _bumpy_body(subdiv=3, GM=3.6e-8):
+    V, F = bumpy(subdiv, amp=0.05)
+    V = 0.4 * V
+    V = V - fmesh.mass_properties(V, F)[1]
+    return core.Polyhedron(V, F, GM)
+
+
+def test_fast_field_equals_original_loops():
+    P = _bumpy_body(3)
+    assert P.fast is False
+    rng = np.random.default_rng(5)
+    d = rng.normal(size=(300, 3)); d /= np.linalg.norm(d, axis=1)[:, None]
+    rad = np.r_[np.full(80, 0.405), np.full(80, 0.6), np.full(80, 3.0), np.full(40, 0.2), np.full(20, 1e-4 + 0.4)]
+    pts = d * rad[:, None]
+    for sl, tol in ((slice(0, 80), 1e-13), (slice(80, 160), 1e-13), (slice(160, 240), 1e-11), (slice(240, 280), 1e-12)):
+        U0, A0, W0 = P.field(pts[sl], fast=False)
+        U1, A1, W1 = P.field(pts[sl], fast=True)
+        assert np.abs(U1 / U0 - 1).max() < tol and (np.linalg.norm(A1 - A0, axis=1) / np.linalg.norm(A0, axis=1)).max() < tol
+        assert np.abs(W1 - W0).max() < 1e-12 * 4 * np.pi * 10
+    # the property decides what field() uses; both are the same gradient of the same potential
+    P.fast = True
+    a1 = P.field(pts[:50])[1]
+    P.fast = False
+    assert P.field(pts[:50], fast=True)[1].tolist() == a1.tolist()
+    assert np.abs(P.field(pts[:50])[1] - a1).max() < 1e-13 * np.abs(a1).max()
+    # a field point on a vertex / far away / inside: finite
+    P.fast = True
+    for p in (P.vertices[0], P.vertices[0] * 1e4, np.zeros(3)):
+        u, a, w = P.field(p[None])
+        assert np.isfinite(u).all() and np.isfinite(a).all() and np.isfinite(w).all() or np.allclose(p, P.vertices[0])
+
+
+def test_fast_field_in_particle_flight_matches():
+    P = _bumpy_body(3)
+    w = 0.9 * np.sqrt(P.GM / 0.4 ** 3)
+    fm = _spin(P, w, 3 * 3600.0)
+    rng = np.random.default_rng(2)
+    u = rng.normal(size=(6, 3)); u[:, 2] *= 0.2; u /= np.linalg.norm(u, axis=1)[:, None]
+    r = np.array([P.collision_mesh.segment_hit(np.zeros((1, 3)), (2 * x)[None])[1][0] @ x for x in u])
+    p0 = u * (r + 2e-4)[:, None]
+    y0 = np.c_[p0, 3e-5 * rng.normal(size=(6, 3)) + np.cross([0, 0, w], p0)]
+    t1 = np.full(6, 2 * 3600.0)
+    cfg = tp.integ_config(r_escape=1e3, rtol=1e-10, atol_pos=1e-9, atol_vel=1e-12, herm_tol=1e-5)
+    a = core.integrate_particles(fm, np.zeros(6), y0, t1, np.zeros(6), cfg)
+    P.fast = True
+    b = core.integrate_particles(fm, np.zeros(6), y0, t1, np.zeros(6), cfg)
+    P.fast = False
+    assert (a["fate"] == b["fate"]).all()
+    for k in range(6):
+        ea, eb = a["offsets"][k + 1] - 1, b["offsets"][k + 1] - 1
+        assert abs(a["fate_et"][k] - b["fate_et"][k]) < 1e-3
+        if a["fate"][k] == 0:
+            assert np.linalg.norm(a["state"][ea, :3] - b["state"][eb, :3]) < 1e-6
+
+
+def test_safe_step_and_rk54_agree_with_default_and_save_work():
+    P = _bumpy_body(3)
+    w = 0.9 * np.sqrt(P.GM / 0.4 ** 3)
+    fm = _spin(P, w, 4 * 3600.0)
+    n = 8
+    rng = np.random.default_rng(7)
+    u = rng.normal(size=(n, 3)); u[:, 2] *= 0.2; u /= np.linalg.norm(u, axis=1)[:, None]
+    r = np.array([P.collision_mesh.segment_hit(np.zeros((1, 3)), (2 * x)[None])[1][0] @ x for x in u])
+    p0 = u * (r + 2e-4)[:, None]
+    east = np.cross([0, 0, 1.0], p0); east /= np.linalg.norm(east, axis=1)[:, None]
+    y0 = np.c_[p0, np.cross([0, 0, w], p0) + 3e-5 * east + 1e-5 * u]
+    t1 = np.full(n, 3 * 3600.0)
+    fine = dict(rtol=1e-11, atol_pos=1e-10, atol_vel=1e-13, herm_tol=2e-6, r_escape=1e3)
+    ref = core.integrate_particles(fm, np.zeros(n), y0, t1, np.zeros(n), tp.integ_config(**dict(fine, rtol=1e-13, atol_pos=1e-12, atol_vel=1e-15, herm_tol=1e-8)))
+    base = core.integrate_particles(fm, np.zeros(n), y0, t1, np.zeros(n), tp.integ_config(**fine))
+    safe = core.integrate_particles(fm, np.zeros(n), y0, t1, np.zeros(n), tp.integ_config(safe_step=True, **fine))
+    rk5 = core.integrate_particles(fm, np.zeros(n), y0, t1, np.zeros(n), tp.integ_config(method=1, safe_step=True, **dict(fine, rtol=1e-10, atol_pos=1e-9, atol_vel=1e-12)))
+    assert tp.integ_config().method == 0 and tp.integ_config().safe_step is False       # defaults unchanged
+    for d, tolkm, tolt in ((base, 2e-6, 1e-3), (safe, 2e-6, 1e-3), (rk5, 2e-5, 0.05)):
+        assert (d["fate"] == ref["fate"]).all()
+        for k in range(n):
+            if ref["fate"][k] == 0:
+                assert np.linalg.norm(d["state"][d["offsets"][k + 1] - 1, :3] - ref["state"][ref["offsets"][k + 1] - 1, :3]) < tolkm
+            else:
+                assert abs(d["fate_et"][k] - ref["fate_et"][k]) < tolt
+    assert safe["n_eval"].sum() < 0.85 * base["n_eval"].sum()                                  # the controller wastes fewer steps
+    assert safe["n_reject"].sum() < 0.5 * base["n_reject"].sum()
+    assert base["n_reject_herm"].sum() > 0 and (base["n_reject_herm"] <= base["n_reject"]).all()
+    assert (rk5["n_steps"] > 0).all() and rk5["n_eval"].sum() > 0

@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <limits>
 #include <unordered_set>
+#include <cstring>
+#include <cstdint>
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -390,9 +392,10 @@ Polyhedron::Polyhedron(const std::vector<double>& V, const std::vector<int>& F, 
     rmax_ = 0.;
     for (int i = 0; i < nv_; i++) rmax_ = std::max(rmax_, norm3(&V_[3*i]));
     cm_ = CollisionMesh(V_, F_, false);
+    build_soa();
 }
 
-void Polyhedron::field(const double p[3], double* U, double a[3], double* omega) const {
+void Polyhedron::field_ref(const double p[3], double* U, double a[3], double* omega) const {
     static thread_local std::vector<double> R;   // r_i = V_i - p, and |r_i|
     R.resize(4 * (size_t)nv_);
     for (int i = 0; i < nv_; i++) {
@@ -427,6 +430,160 @@ void Polyhedron::field(const double p[3], double* U, double a[3], double* omega)
     if (U) *U = 0.5 * Gsig_ * (ue - uf);
     if (a) for (int k = 0; k < 3; k++) a[k] = Gsig_ * (-ae[k] + af[k]);
     if (omega) *omega = om;
+}
+
+// ---- the vectorised field --------------------------------------------------------------------------
+// Same sums as field_ref, but: structure-of-arrays data, the vertex distances computed once per call, blocks of
+// facets / edges processed in branch-free elementwise loops (auto-vectorised) with inlined log and atan2
+// (below, ~1 ulp, no libm calls), then summed with independent accumulators. Differs from field_ref by rounding
+// (~1e-15 relative) only.
+namespace {
+// log(x) for finite x > 0 (normal): x = 2^k m, m in [sqrt(1/2), sqrt(2)), log m = 2 s Q(s^2), s = (m-1)/(m+1).
+// Returns x itself for x = inf (a field point on an edge; as std::log would, positive infinity).
+// Polynomial coefficients, read through a volatile pointer so that the vectorised loops load them (ld1r) instead
+// of rebuilding every constant from 4 immediates each iteration.
+static const double kFC[] = {
+    // log: Q(w) coefficients from the highest power (7) down to 0
+    0.0740485518032763835, 0.0765626407418209548, 0.090918158401146644, 0.111110985283630233,
+    0.142857143803208399, 0.199999999996511691, 0.333333333333338228, 1.,
+    // atan: coefficients of the u^11 .. u^0 terms
+    -0.0178053972054194452, 0.0379652574538659362, -0.0503510245660155184, 0.0584687829733087252,
+    -0.0666295181362919009, 0.0769204533090222495, -0.0909089680906402708, 0.111111107449196582,
+    -0.142857142792502449, 0.199999999999408915, -0.333333333333331212, 1.,
+    // ln2 (high, low), pi/4, pi/2, pi, tan(pi/8)
+    6.93147180369123816490e-01, 1.90821492927058770002e-10, 0.78539816339744830962, 1.57079632679489661923,
+    3.14159265358979323846, 0.41421356237309504880};
+static const double* volatile kFCp = kFC;
+
+static inline double flog(double x, const double* c) {
+    uint64_t ix; std::memcpy(&ix, &x, 8);
+    int64_t k = ((int64_t)(ix - 0x3FE6A09E667F3BCDull)) >> 52;
+    uint64_t im = ix - ((uint64_t)k << 52);
+    double m; std::memcpy(&m, &im, 8);
+    double s = (m - 1.) / (m + 1.), w = s * s;
+    double q = c[0];
+    q = q*w + c[1]; q = q*w + c[2]; q = q*w + c[3]; q = q*w + c[4]; q = q*w + c[5]; q = q*w + c[6]; q = q*w + c[7];
+    double kd = (double)k;
+    double r = kd * c[20] + (2.*s*q + kd * c[21]);
+    return x > 1.7976931348623157e308 ? x : r;
+}
+// atan2(y, x) (y, x not both 0; (0, 0) gives 0): z = min/max in [0, 1], reduced to |z'| <= tan(pi/8).
+static inline double fatan2(double y, double x, const double* c) {
+    double ax = std::fabs(x), ay = std::fabs(y);
+    double mx = std::max(ax, ay), mn = std::min(ax, ay);
+    double z = mx > 0. ? mn / mx : 0.;
+    bool red = z > c[25];
+    double zr = red ? (z - 1.) / (z + 1.) : z;
+    double u = zr * zr;
+    double q = c[8];
+    q = q*u + c[9]; q = q*u + c[10]; q = q*u + c[11]; q = q*u + c[12]; q = q*u + c[13]; q = q*u + c[14];
+    q = q*u + c[15]; q = q*u + c[16]; q = q*u + c[17]; q = q*u + c[18]; q = q*u + c[19];
+    double r = zr * q + (red ? c[22] : 0.);
+    r = ax < ay ? c[23] - r : r;
+    r = x < 0. ? c[24] - r : r;
+    return std::copysign(r, y);
+}
+constexpr int FB = 128;       // block length of the elementwise loops
+#if defined(__clang__)
+#define F2BP_VEC _Pragma("clang loop vectorize(enable) interleave(enable)")
+#elif defined(__GNUC__)
+#define F2BP_VEC _Pragma("GCC ivdep")
+#else
+#define F2BP_VEC
+#endif
+// sum of n (<= FB) values with 4 independent accumulators
+static inline double sum_arr(const double* a, int n) {
+    double s0 = 0., s1 = 0., s2 = 0., s3 = 0.;
+    int i = 0;
+    for (; i + 4 <= n; i += 4) { s0 += a[i]; s1 += a[i+1]; s2 += a[i+2]; s3 += a[i+3]; }
+    for (; i < n; i++) s0 += a[i];
+    return (s0 + s1) + (s2 + s3);
+}
+}  // namespace
+
+void Polyhedron::build_soa() {
+    // facet f: rows 0-8 the vertices' coordinates (x1 y1 z1 x2 .. z3), 9-11 the unit normal; edge e: rows 0-5 the end
+    // points (xi yi zi xj yj zj), 6-11 the dyad, 12 the length; row c of n entries at [c*n + i]
+    fc_.resize(12 * (size_t)nf_); ec_.resize(13 * (size_t)ne_);
+    for (int f = 0; f < nf_; f++) {
+        const double* p1 = &V_[3*F_[3*f]]; const double* p2 = &V_[3*F_[3*f+1]]; const double* p3 = &V_[3*F_[3*f+2]];
+        double e1[3] = {p2[0]-p1[0], p2[1]-p1[1], p2[2]-p1[2]}, e2[3] = {p3[0]-p1[0], p3[1]-p1[1], p3[2]-p1[2]}, n[3];
+        cross3(e1, e2, n);
+        double nn = norm3(n);
+        for (int k = 0; k < 3; k++) {
+            fc_[(size_t)k*nf_ + f] = p1[k]; fc_[(size_t)(3+k)*nf_ + f] = p2[k]; fc_[(size_t)(6+k)*nf_ + f] = p3[k];
+            fc_[(size_t)(9+k)*nf_ + f] = n[k] / nn;
+        }
+    }
+    for (int e = 0; e < ne_; e++) {
+        for (int k = 0; k < 3; k++) { ec_[(size_t)k*ne_ + e] = V_[3*E_[2*e]+k]; ec_[(size_t)(3+k)*ne_ + e] = V_[3*E_[2*e+1]+k]; }
+        for (int c = 0; c < 6; c++) ec_[(size_t)(6+c)*ne_ + e] = Ed_[6*e+c];
+        ec_[(size_t)12*ne_ + e] = Ee_[e];
+    }
+}
+
+void Polyhedron::field_fast(const double p[3], double* U, double a[3], double* omega) const {
+    const double px = p[0], py = p[1], pz = p[2];
+    const double* fcp = kFCp;
+    double ue = 0., ae[3] = {0., 0., 0.};
+    {
+        alignas(16) double o0[FB], o1[FB], o2[FB], o3[FB];
+        for (int e0 = 0; e0 < ne_; e0 += FB) {
+            int nb = std::min(FB, ne_ - e0);
+            const double* c = ec_.data() + e0;
+            const double *xi = c, *yi = c + ne_, *zi = c + 2*(size_t)ne_, *xj = c + 3*(size_t)ne_, *yj = c + 4*(size_t)ne_, *zj = c + 5*(size_t)ne_;
+            const double *sxx = c + 6*(size_t)ne_, *syy = c + 7*(size_t)ne_, *szz = c + 8*(size_t)ne_;
+            const double *sxy = c + 9*(size_t)ne_, *sxz = c + 10*(size_t)ne_, *syz = c + 11*(size_t)ne_, *el = c + 12*(size_t)ne_;
+            F2BP_VEC
+            for (int j = 0; j < nb; j++) {
+                double ax = xi[j] - px, ay = yi[j] - py, az = zi[j] - pz;
+                double bx = xj[j] - px, by = yj[j] - py, bz = zj[j] - pz;
+                double s = std::sqrt(ax*ax + ay*ay + az*az) + std::sqrt(bx*bx + by*by + bz*bz);
+                double L = flog((s + el[j]) / (s - el[j]), fcp);
+                double vx = sxx[j]*ax + sxy[j]*ay + sxz[j]*az;
+                double vy = sxy[j]*ax + syy[j]*ay + syz[j]*az;
+                double vz = sxz[j]*ax + syz[j]*ay + szz[j]*az;
+                o0[j] = L * (ax*vx + ay*vy + az*vz);
+                o1[j] = L*vx; o2[j] = L*vy; o3[j] = L*vz;
+            }
+            ue += sum_arr(o0, nb); ae[0] += sum_arr(o1, nb); ae[1] += sum_arr(o2, nb); ae[2] += sum_arr(o3, nb);
+        }
+    }
+    double uf = 0., af[3] = {0., 0., 0.}, om = 0.;
+    {
+        alignas(16) double o0[FB], o1[FB], o2[FB], o3[FB], o4[FB];
+        for (int f0 = 0; f0 < nf_; f0 += FB) {
+            int nb = std::min(FB, nf_ - f0);
+            const double* c = fc_.data() + f0;
+            const double *X1 = c, *Y1 = c + nf_, *Z1 = c + 2*(size_t)nf_, *X2 = c + 3*(size_t)nf_, *Y2 = c + 4*(size_t)nf_, *Z2 = c + 5*(size_t)nf_;
+            const double *X3 = c + 6*(size_t)nf_, *Y3 = c + 7*(size_t)nf_, *Z3 = c + 8*(size_t)nf_;
+            const double *nx = c + 9*(size_t)nf_, *ny = c + 10*(size_t)nf_, *nz = c + 11*(size_t)nf_;
+            F2BP_VEC
+            for (int j = 0; j < nb; j++) {
+                double x1 = X1[j] - px, y1 = Y1[j] - py, z1 = Z1[j] - pz;
+                double x2 = X2[j] - px, y2 = Y2[j] - py, z2 = Z2[j] - pz;
+                double x3 = X3[j] - px, y3 = Y3[j] - py, z3 = Z3[j] - pz;
+                double n1 = std::sqrt(x1*x1 + y1*y1 + z1*z1), n2 = std::sqrt(x2*x2 + y2*y2 + z2*z2), n3 = std::sqrt(x3*x3 + y3*y3 + z3*z3);
+                double cx = y2*z3 - z2*y3, cy = z2*x3 - x2*z3, cz = x2*y3 - y2*x3;
+                double num = x1*cx + y1*cy + z1*cz;
+                double d23 = x2*x3 + y2*y3 + z2*z3, d31 = x3*x1 + y3*y1 + z3*z1, d12 = x1*x2 + y1*y2 + z1*z2;
+                double den = n1*n2*n3 + n1*d23 + n2*d31 + n3*d12;
+                double w = 2. * fatan2(num, den, fcp);
+                double cc = nx[j]*x1 + ny[j]*y1 + nz[j]*z1;       // n . r1; the dyad n n^T r1 = n cc
+                double wc = w * cc;
+                o0[j] = wc * cc;
+                o1[j] = wc*nx[j]; o2[j] = wc*ny[j]; o3[j] = wc*nz[j]; o4[j] = w;
+            }
+            uf += sum_arr(o0, nb); af[0] += sum_arr(o1, nb); af[1] += sum_arr(o2, nb); af[2] += sum_arr(o3, nb); om += sum_arr(o4, nb);
+        }
+    }
+    if (U) *U = 0.5 * Gsig_ * (ue - uf);
+    if (a) for (int k = 0; k < 3; k++) a[k] = Gsig_ * (-ae[k] + af[k]);
+    if (omega) *omega = om;
+}
+
+void Polyhedron::field(const double p[3], double* U, double a[3], double* omega) const {
+    if (fast_) field_fast(p, U, a, omega); else field_ref(p, U, a, omega);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -855,6 +1012,40 @@ const double B7_[13] = {13451932./455176623., 0., 0., 0., 0., -808719846./976000
                         656045339./265891186., -3867574721./1518517206., 465885868./322736535.,
                         53011238./667516719., 2./45., 0.};
 
+// An explicit embedded RK pair: s stages, A[j][m] (m < j) the weight of stage m in stage j, solution weights bh (the
+// order-p method that is propagated) and bl (the embedded one), err exponent 1/(p_embedded + 1); fsal: the last stage is
+// the derivative at the end of the step (A[s-1] = bh), so one evaluation is shared with the next step.
+struct Tab {
+    int s = 0; bool fsal = false; double expo = 0.125;
+    double c[13] = {}, A[13][12] = {}, bh[13] = {}, bl[13] = {};
+};
+static Tab make_dp8() {
+    Tab T; T.s = 13; T.expo = 1. / 8.;
+    for (int j = 0; j < 13; j++) { T.c[j] = C_[j]; T.bh[j] = B8_[j]; T.bl[j] = B7_[j]; }
+    for (int j = 1; j < 13; j++) for (int m = 0; m < j; m++) T.A[j][m] = A_[m][j-1];
+    return T;
+}
+// Dormand & Prince (1980) 5(4)7M (FSAL), propagating the 5th-order solution
+static Tab make_dp5() {
+    Tab T; T.s = 7; T.fsal = true; T.expo = 1. / 5.;
+    const double c[7] = {0., 1./5., 3./10., 4./5., 8./9., 1., 1.};
+    const double A[7][6] = {
+        {0}, {1./5.},
+        {3./40., 9./40.},
+        {44./45., -56./15., 32./9.},
+        {19372./6561., -25360./2187., 64448./6561., -212./729.},
+        {9017./3168., -355./33., 46732./5247., 49./176., -5103./18656.},
+        {35./384., 0., 500./1113., 125./192., -2187./6784., 11./84.}};
+    const double b5[7] = {35./384., 0., 500./1113., 125./192., -2187./6784., 11./84., 0.};
+    const double b4[7] = {5179./57600., 0., 7571./16695., 393./640., -92097./339200., 187./2100., 1./40.};
+    for (int j = 0; j < 7; j++) { T.c[j] = c[j]; T.bh[j] = b5[j]; T.bl[j] = b4[j]; for (int m = 0; m < 6; m++) T.A[j][m] = A[j][m]; }
+    return T;
+}
+static const Tab& tableau(int method) {
+    static const Tab dp8 = make_dp8(), dp5 = make_dp5();
+    return method == 1 ? dp5 : dp8;
+}
+
 struct Deriv {
     const ForceModel& fm; double cram; long* nev;
     void operator()(double t, const double* y, double* f, double* omA, double* omB) const {
@@ -884,6 +1075,7 @@ void integrate_one(const ForceModel& fm, double t0, const double* y0, double t1,
 #endif
     long nev = 0;
     Deriv F{fm, cram, &nev};
+    const Tab& TB = tableau(ic.method);
     double y[6], f[6], k[13][6], ytmp[6], y8[6], y7[6], ynew[6], fnew[6];
     for (int i = 0; i < 6; i++) y[i] = y0[i];
     double t = t0;
@@ -902,36 +1094,47 @@ void integrate_one(const ForceModel& fm, double t0, const double* y0, double t1,
     h = std::min(h, 10.);
     const double atol[6] = {ic.atol_pos, ic.atol_pos, ic.atol_pos, ic.atol_vel, ic.atol_vel, ic.atol_vel};
     out.fate = ALIVE;
+    bool just_rejected = false;
     while (dir * (t1 - t) > 0.) {
         if (out.n_steps + out.n_reject > ic.max_steps || h < ic.hmin) { out.fate = FAILED; break; }
         double hs = dir * std::min(h, std::fabs(t1 - t));     // signed step
         bool last = (std::fabs(hs) >= std::fabs(t1 - t));
         for (int i = 0; i < 6; i++) k[0][i] = f[i];
-        for (int j = 1; j < 13; j++) {
+        const int nst = TB.fsal ? TB.s - 1 : TB.s;
+        for (int j = 1; j < nst; j++) {
             for (int i = 0; i < 6; i++) {
                 double s = 0.;
-                for (int m = 0; m < j; m++) s += A_[m][j-1] * k[m][i];
+                for (int m = 0; m < j; m++) s += TB.A[j][m] * k[m][i];
                 ytmp[i] = y[i] + hs * s;
             }
-            F(t + C_[j] * hs, ytmp, k[j], nullptr, nullptr);
+            F(t + TB.c[j] * hs, ytmp, k[j], nullptr, nullptr);
+        }
+        double tn = last ? t1 : t + hs;
+        if (TB.fsal) {
+            for (int i = 0; i < 6; i++) {
+                double s = 0.;
+                for (int m = 0; m < nst; m++) s += TB.bh[m] * k[m][i];
+                ynew[i] = y[i] + hs * s;
+            }
+            F(tn, ynew, k[nst], &omA, &omB);
         }
         double err = 0.;
         for (int i = 0; i < 6; i++) {
             double s8 = 0., s7 = 0.;
-            for (int m = 0; m < 13; m++) { s8 += B8_[m] * k[m][i]; s7 += B7_[m] * k[m][i]; }
+            for (int m = 0; m < TB.s; m++) { s8 += TB.bh[m] * k[m][i]; s7 += TB.bl[m] * k[m][i]; }
             y8[i] = y[i] + hs * s8; y7[i] = y[i] + hs * s7;
             double sc = atol[i] + ic.rtol * std::max(std::fabs(y[i]), std::fabs(y8[i]));
             err = std::max(err, std::fabs(y8[i] - y7[i]) / sc);
         }
         if (!(err <= 1.)) {
-            out.n_reject++;
-            double fac = std::isfinite(err) ? std::max(0.2, 0.9 * std::pow(err, -1./8.)) : 0.2;
+            out.n_reject++; just_rejected = true;
+            double fac = std::isfinite(err) ? std::max(0.2, 0.9 * std::pow(err, -TB.expo)) : 0.2;
             h = std::fabs(hs) * fac;
             continue;
         }
         for (int i = 0; i < 6; i++) ynew[i] = y8[i];
-        double tn = last ? t1 : t + hs;
-        F(tn, ynew, fnew, &omA, &omB);
+        if (TB.fsal) { for (int i = 0; i < 6; i++) fnew[i] = k[nst][i]; }
+        else F(tn, ynew, fnew, &omA, &omB);
         // Hermite rule: cubic vs quintic Hermite at the midpoint
         double hd = 0.;
         for (int i = 0; i < 3; i++) {
@@ -940,7 +1143,7 @@ void integrate_one(const ForceModel& fm, double t0, const double* y0, double t1,
         }
         hd = std::sqrt(hd);
         if (hd > ic.herm_tol) {
-            out.n_reject++;
+            out.n_reject++; out.n_reject_herm++; just_rejected = true;
             h = std::fabs(hs) * std::max(0.2, std::min(0.9, 0.9 * std::pow(ic.herm_tol / hd, 0.25)));
             continue;
         }
@@ -1019,7 +1222,12 @@ void integrate_one(const ForceModel& fm, double t0, const double* y0, double t1,
         for (int i = 0; i < 6; i++) { y[i] = ynew[i]; f[i] = fnew[i]; }
         out.t.push_back(t);
         out.y.insert(out.y.end(), y, y + 6);
-        double fac = err > 0. ? std::min(4., std::max(0.2, 0.9 * std::pow(err, -1./8.))) : 4.;
+        double fac = err > 0. ? std::min(4., std::max(0.2, 0.9 * std::pow(err, -TB.expo))) : 4.;
+        if (ic.safe_step) {
+            if (hd > 0.) fac = std::min(fac, 0.9 * std::pow(ic.herm_tol / hd, 0.25));
+            if (just_rejected) fac = std::min(fac, 1.);
+        }
+        just_rejected = false;
         if (!last) h = std::min(ic.hmax, std::fabs(hs) * fac);
     }
     if (out.fate == ALIVE) {
@@ -1093,7 +1301,7 @@ std::vector<ParticleOut> integrate_particles_span(const ForceModel& fm,
             o.fate = fw.fate; o.fate_t = fw.fate_t;
             for (int k = 0; k < 3; k++) o.site[k] = fw.site[k];
         }
-        o.n_steps = bw.n_steps + fw.n_steps; o.n_reject = bw.n_reject + fw.n_reject;
+        o.n_steps = bw.n_steps + fw.n_steps; o.n_reject = bw.n_reject + fw.n_reject; o.n_reject_herm = bw.n_reject_herm + fw.n_reject_herm;
         o.n_eval = bw.n_eval + fw.n_eval; o.cpu_s = bw.cpu_s + fw.cpu_s;
     }
     return out;

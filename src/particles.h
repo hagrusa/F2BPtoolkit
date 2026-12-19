@@ -88,6 +88,13 @@ public:
     // U -> GM/r far away; acceleration = grad U), acceleration a (km/s^2), and the
     // sum of the facets' signed solid angles (4 pi inside, 0 outside, 2 pi on a face).
     void field(const double p[3], double* U, double a[3], double* omega) const;
+    // field() by the original scalar loops (libm log / atan2) and by the vectorised ones (structure-of-arrays,
+    // inlined log / atan2 good to ~1 ulp); they differ by rounding only (~1e-15 relative). set_fast chooses
+    // which field() uses (default: the original).
+    void field_ref(const double p[3], double* U, double a[3], double* omega) const;
+    void field_fast(const double p[3], double* U, double a[3], double* omega) const;
+    void set_fast(bool on) { fast_ = on; }
+    bool fast() const { return fast_; }
     // Intersection queries, through the facets' CollisionMesh (see there); inside() is the
     // exact ray-parity test (the solid-angle sum of field() is the same answer, but costs O(nf)).
     bool inside(const double p[3]) const { return cm_.inside(p); }
@@ -114,6 +121,9 @@ private:
     std::vector<double> Ed_;     // ne*6 edge dyads n_A n_A^e^T + n_B n_B^e^T (symmetric part)
     std::vector<double> Ee_;     // ne edge lengths
     CollisionMesh cm_;           // the facets, indexed
+    bool fast_ = false;
+    std::vector<double> fc_, ec_;        // field_fast's structure-of-arrays copies of the facets / edges (see build_soa)
+    void build_soa();
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -284,6 +294,8 @@ struct IntegConfig {
     double sub_dt = 20.;         // s: sub-chord length for the collision sweep
     long   max_steps = 5000000;
     int    threads = 0;          // 0: OpenMP default
+    int    method = 0;           // 0: Prince-Dormand RK8(7)13M, 1: Dormand-Prince RK5(4)7M
+    bool   safe_step = false;    // step control: also predict the Hermite test's limit, no growth right after a rejection
 };
 
 enum Fate : int { ALIVE = 0, IMPACT_PRIMARY = 1, IMPACT_SECONDARY = 2, ESCAPE = 3, FAILED = 4 };
@@ -299,6 +311,7 @@ struct ParticleOut {
     double origin_t = 0.;
     double origin_site[3] = {0., 0., 0.};
     long n_steps = 0, n_reject = 0, n_eval = 0;
+    long n_reject_herm = 0;      // of n_reject, those by the Hermite (herm_tol) test
     double cpu_s = 0.;
     std::vector<double> t;     // samples
     std::vector<double> y;     // samples * 6

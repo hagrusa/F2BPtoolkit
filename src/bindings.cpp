@@ -119,8 +119,11 @@ static void bind_particles(py::module_& m) {
         .def_property_readonly("vertices", [](const Polyhedron& P) { return darr({(ssize_t)P.nv(), (ssize_t)3}, P.vertices().data()); })
         .def_property_readonly("facets", [](const Polyhedron& P) { return iarr({(ssize_t)P.nf(), (ssize_t)3}, P.facets().data()); })
         .def_property_readonly("collision_mesh", &Polyhedron::collision_mesh, py::return_value_policy::reference_internal)
-        .def("field", [](const Polyhedron& P, darr pts) {
+        .def_property("fast", &Polyhedron::fast, &Polyhedron::set_fast,
+            "True: field() uses the vectorised evaluation (inlined log / atan2, ~1e-15 relative from the original loops); default False")
+        .def("field", [](const Polyhedron& P, darr pts, int fast) {
             need_cols(pts, 3, "points");
+            bool fst = fast < 0 ? P.fast() : fast != 0;
             ssize_t n = pts.shape(0);
             darr U(n), A({n, (ssize_t)3}), W(n);
             const double* p = pts.data();
@@ -128,10 +131,12 @@ static void bind_particles(py::module_& m) {
             {
                 py::gil_scoped_release rel;
                 #pragma omp parallel for schedule(dynamic, 16)
-                for (ssize_t i = 0; i < n; i++) P.field(p + 3*i, u + i, a + 3*i, w + i);
+                for (ssize_t i = 0; i < n; i++) {
+                    if (fst) P.field_fast(p + 3*i, u + i, a + 3*i, w + i); else P.field_ref(p + 3*i, u + i, a + 3*i, w + i);
+                }
             }
             return py::make_tuple(U, A, W);
-        }, py::arg("points"), "(U, acc, omega) at body-frame points (n,3): potential (km^2/s^2, positive), acceleration (km/s^2), solid-angle sum (4 pi inside)");
+        }, py::arg("points"), py::arg("fast") = -1, "(U, acc, omega) at body-frame points (n,3); fast=True/False overrides the polyhedron's setting: potential (km^2/s^2, positive), acceleration (km/s^2), solid-angle sum (4 pi inside)");
     bind_queries(poly);
 
     py::class_<SphHarm>(m, "SphHarm",
@@ -289,6 +294,8 @@ static void bind_particles(py::module_& m) {
         .def_readwrite("r_escape", &IntegConfig::r_escape)
         .def_readwrite("sub_dt", &IntegConfig::sub_dt)
         .def_readwrite("max_steps", &IntegConfig::max_steps)
+        .def_readwrite("method", &IntegConfig::method)
+        .def_readwrite("safe_step", &IntegConfig::safe_step)
         .def_readwrite("threads", &IntegConfig::threads);
 
     auto pack = [](std::vector<ParticleOut>& res) {
@@ -297,7 +304,7 @@ static void bind_particles(py::module_& m) {
         py::array_t<long long> off(n + 1);
         py::array_t<int> fate(n), origin(n);
         darr fate_t(n), site({n, (ssize_t)3}), origin_t(n), osite({n, (ssize_t)3}), T(N), Y({N, (ssize_t)6}), cpu(n);
-        py::array_t<long long> nst(n), nrej(n), nev(n);
+        py::array_t<long long> nst(n), nrej(n), nev(n), nrh(n);
         ssize_t k = 0;
         for (ssize_t i = 0; i < n; i++) {
             auto& r = res[i];
@@ -305,7 +312,7 @@ static void bind_particles(py::module_& m) {
             fate.mutable_data()[i] = r.fate; fate_t.mutable_data()[i] = r.fate_t;
             origin.mutable_data()[i] = r.origin; origin_t.mutable_data()[i] = r.origin_t;
             for (int j = 0; j < 3; j++) { site.mutable_data()[3*i+j] = r.site[j]; osite.mutable_data()[3*i+j] = r.origin_site[j]; }
-            nst.mutable_data()[i] = r.n_steps; nrej.mutable_data()[i] = r.n_reject; nev.mutable_data()[i] = r.n_eval;
+            nst.mutable_data()[i] = r.n_steps; nrej.mutable_data()[i] = r.n_reject; nev.mutable_data()[i] = r.n_eval; nrh.mutable_data()[i] = r.n_reject_herm;
             cpu.mutable_data()[i] = r.cpu_s;
             std::copy(r.t.begin(), r.t.end(), T.mutable_data() + k);
             std::copy(r.y.begin(), r.y.end(), Y.mutable_data() + 6*k);
@@ -315,7 +322,7 @@ static void bind_particles(py::module_& m) {
         py::dict d;
         d["offsets"] = off; d["fate"] = fate; d["fate_et"] = fate_t; d["fate_site"] = site;
         d["origin"] = origin; d["origin_et"] = origin_t; d["origin_site"] = osite;
-        d["et"] = T; d["state"] = Y; d["n_steps"] = nst; d["n_reject"] = nrej; d["n_eval"] = nev;
+        d["et"] = T; d["state"] = Y; d["n_steps"] = nst; d["n_reject"] = nrej; d["n_eval"] = nev; d["n_reject_herm"] = nrh;
         d["wall_s"] = cpu;
         return d;
     };

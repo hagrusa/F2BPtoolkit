@@ -489,6 +489,29 @@ steps and evaluations of the defaults at no loss of accuracy against the exact p
 about a fifth); `rtol` alone, or looser than this, buys little or costs accuracy. `herm_tol=1e-3` means the
 saved samples interpolate only to about a metre.
 
+### Speed options
+
+Where the time goes: with a polyhedron (or a gravity table next to the surface) essentially all of it is in the
+polyhedron's field, and in that the `log` of every edge and the `atan2` of every facet (13 field evaluations per step of
+the default RK8(7), a few more for rejected steps). Collision checks, pose interpolation and the Python call are well below
+1% of a call that flies a few particles. Three options reduce the cost; all are off by default and the defaults give
+bit-identical results to before.
+
+- `ParticleField(..., fast_field=True)` (or `polyhedron.fast = True`): the same sums, evaluated in
+  structure-of-arrays blocks that the compiler vectorises, with an inlined `log` / `atan2` good to about 1 ulp. 1.2-1.3x
+  faster per evaluation on Apple arm64; equal to the original loops to ~1e-14 relative near the body (both carry the same
+  cancellation error far from it, checked against a 40-digit evaluation), so trajectories agree to the integration tolerance.
+- `integ_config(safe_step=True)`: the step-size controller also predicts the limit of the `herm_tol` test from the Hermite
+  error it just measured, and does not enlarge the step right after a rejection. The default controller grows the step by the
+  error estimate alone, is stopped by `herm_tol`, shrinks, grows again..., so about half of the attempts at the fine setting
+  are rejected (and ~15 rejections are spent on the last second before an impact). With `safe_step` about a fifth are:
+  roughly 1.7x fewer evaluations at the fine setting, 1.1-1.2x at the crude one, with the same accuracy.
+- `integ_config(method=1)`: Dormand-Prince RK5(4) (6 evaluations per step instead of 12) instead of RK8(7). Measured on 6 h flights from the surface of a 0.4 km body: at equal accuracy after 6 h it needs as many or slightly more
+  evaluations than RK8(7) (and about twice the impact-time error); it is more accurate after 1-2 h because its shorter steps make the
+  cubic Hermite output finer. RK8(7) stays the default.
+
+`n_reject_herm` in the result counts the rejections made by the `herm_tol` test.
+
 ### Faster binary integration
 
 The mutual potential is now evaluated from precomputed tables of its terms, which takes about

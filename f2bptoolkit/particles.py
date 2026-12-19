@@ -447,7 +447,9 @@ def force_config(primary=True, secondary=True, sun_tide=True, srp=True, eclipse=
 
 def integ_config(**kw):
     """IntegConfig with defaults rtol 1e-12, atol 1e-10 km / 1e-13 km/s, hmax 1800 s,
-    herm_tol 2e-6 km (2 mm), r_escape 50 km, sub_dt 20 s; any field can be overridden."""
+    herm_tol 2e-6 km (2 mm), r_escape 50 km, sub_dt 20 s, method 0 (Prince-Dormand RK8(7); 1: Dormand-Prince RK5(4)),
+    safe_step False (True: the step-size controller also predicts the herm_tol limit and does not grow the step right after
+    a rejection: far fewer rejected steps, ~1.7x cheaper at the fine setting, same accuracy); any field can be overridden."""
     c = _core.IntegConfig()
     for k, v in kw.items():
         if not hasattr(c, k):
@@ -484,10 +486,15 @@ class ParticleField:
         The table must come from this body's polyhedron (mesh hash checked) unless ``table_mesh_check=False``, which
         only checks the GM: then the table can be built from a fine polyhedron while ``primary`` / ``secondary`` (the
         fallback in the cells cut by the surface and outside the box) is a coarse, cheap one.
+    fast_field : bool
+        True: evaluate the gravity polyhedra with the vectorised field (``Polyhedron.fast = True``; set on the
+        ``primary`` / ``secondary`` objects given): the same sums with inlined log / atan2 (~1 ulp), 1.2-1.3x faster, equal to the
+        original loops to ~1e-15 relative (both carry the same cancellation error far from the body).  Default False (the original loops).
     """
 
     def __init__(self, binary, primary, secondary, sun=None, force=None, gravity="hybrid", exterior=None,
-                 k=2.0, tol=1e-8, blend=0.04, collision=None, table=None, table_mesh_check=True):
+                 k=2.0, tol=1e-8, blend=0.04, collision=None, table=None, table_mesh_check=True,
+                 fast_field=False):
         """``gravity``: "hybrid" (default) — each body's exact polyhedron inside the switch radius
         r_in = k * rmax of its centre (rmax: the body's bounding radius), an exterior
         spherical-harmonic expansion fitted to the same polyhedron (error <= tol on the switch
@@ -499,6 +506,10 @@ class ParticleField:
         r_in, r_out)} to skip the fits.  ``self.gravity_report`` describes the result (degree,
         r_in_km, r_out_km, errors per body)."""
         self.binary, self.primary, self.secondary, self.sun = binary, primary, secondary, sun
+        if fast_field:
+            for P in (primary, secondary):
+                if P is not None:
+                    P.fast = True
         self.force = force or force_config(sun_tide=sun is not None, srp=sun is not None)
         self.t_ref = float(binary.et[0])
         self._A, self._B = binary.tables(self.t_ref)
