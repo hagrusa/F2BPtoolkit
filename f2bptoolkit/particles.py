@@ -13,7 +13,8 @@ the C++ core (:func:`integrate_particles`).  Forces on a particle:
   (``P_1au`` = 1361 W m^-2 / c), switched off when the ray from the particle to the
   Sun's centre hits either body (a point Sun: umbra only, no penumbra).
 
-Gravity always comes from the polyhedra; impacts, launch sites, the starts-inside check and
+Gravity always comes from the polyhedra (or, near a body, from its precomputed
+:class:`GravityTable`, see :func:`tabulate`: a constant-time interpolation of the same field); impacts, launch sites, the starts-inside check and
 the eclipses use each body's collision mesh, which is its gravity mesh unless a (typically
 finer) one is given with ``ParticleField(..., collision=...)``.
 
@@ -30,6 +31,8 @@ axes).  Attitude matrices R map body-fixed vectors to N.
 """
 
 import json
+import hashlib
+import time
 import numpy as np
 
 from . import _core
@@ -278,6 +281,161 @@ class SunEphemeris:
         return _core.HermiteTable(self.et - t_ref, self.pos, self.vel)
 
 
+# ── precomputed gravity table ─────────────────────────────────────────────────
+
+TABLE_VERSION = 1
+# altitude bands (km above the facets) of the accuracy report: 0.1-1 m, 1-5 m, 5-20 m, 20-100 m, > 100 m
+BANDS_KM = (1e-4, 1e-3, 5e-3, 2e-2, 1e-1, np.inf)
+
+
+def mesh_hash(poly):
+    """Hash of a polyhedron's vertices, facets and GM (identifies the mesh a table was built from)."""
+    h = hashlib.sha256()
+    h.update(np.ascontiguousarray(poly.vertices, dtype=np.float64).tobytes())
+    h.update(np.ascontiguousarray(poly.facets, dtype=np.int32).tobytes())
+    h.update(np.float64(poly.GM).tobytes())
+    return h.hexdigest()[:32]
+
+
+class GravityTable:
+    """A polyhedron's gravity tabulated on a uniform Cartesian grid in its body frame (see :func:`tabulate`), for
+    ``ParticleField(..., table={body: table})``.  ``core`` is the C++ table; ``meta`` the build parameters and
+    ``report`` the build cost and the measured interpolation error."""
+
+    def __init__(self, core, meta, report=None):
+        self.core, self.meta, self.report = core, dict(meta), report or {}
+
+    n_nodes = property(lambda s: s.core.n_nodes)
+    nbytes = property(lambda s: s.core.nbytes)
+    spacing = property(lambda s: s.core.spacing)
+    half = property(lambda s: np.array(s.core.half))      # (hx, hy, hz) km
+
+    def field(self, points):
+        """(U, acceleration, ok) at body-frame points (n,3) km; NaN / False outside the box or in a cell not
+        tabulated (deep inside the body).  The acceleration is the exact gradient of the interpolated U."""
+        return self.core.field(np.ascontiguousarray(np.atleast_2d(points), dtype=float))
+
+    def check(self, poly, mesh=True):
+        """Raise ValueError unless this table was built from ``poly`` (same vertices, facets, GM); with
+        ``mesh=False`` only the GM must match (a table of a fine mesh for a body whose polyhedron is coarser)."""
+        if mesh and self.meta["mesh_hash"] != mesh_hash(poly):
+            raise ValueError("this GravityTable was built from a different mesh / GM than the polyhedron given")
+        if abs(self.core.GM - poly.GM) > 1e-12 * abs(poly.GM):
+            raise ValueError(f"this GravityTable has GM {self.core.GM}, the polyhedron {poly.GM}")
+
+    def save(self, path):
+        """One .npz: the node data (U, ax, ay, az) and the metadata (mesh hash, GM, spacing, n, version)."""
+        meta = dict(self.meta, version=TABLE_VERSION, n=list(self.core.n), spacing_km=self.core.spacing, GM=self.core.GM,
+                    mixed=self.core.mixed, margin=self.core.margin)
+        np.savez(path, meta=json.dumps(meta), report=json.dumps(self.report), data=self.core.data)
+
+    @classmethod
+    def load(cls, path, poly=None, mesh=True):
+        """Load a saved table; with ``poly`` refuse (ValueError) one built from another mesh / GM (``mesh=False``:
+        only GM)."""
+        d = np.load(path, allow_pickle=False)
+        meta = json.loads(str(d["meta"]))
+        if meta.get("version") != TABLE_VERSION:
+            raise ValueError(f"unsupported GravityTable version {meta.get('version')} (this code reads {TABLE_VERSION})")
+        core = _core.GravityTable(tuple(meta["n"]), meta["spacing_km"], meta["GM"], d["data"], meta["mixed"], meta["margin"])
+        t = cls(core, meta, json.loads(str(d["report"])))
+        if poly is not None:
+            t.check(poly, mesh)
+        return t
+
+
+def _check_points(poly, n, lo, hi, half, rng):
+    """n random points between altitude lo and hi (km, log-uniform) above random facets (along the facet normal),
+    outside the body and inside the box (half-widths ``half`` (3,))."""
+    V, F = poly.vertices, poly.facets
+    T = V[F]
+    cr = np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0])
+    area = np.linalg.norm(cr, axis=1)
+    out = np.empty((0, 3))
+    for _ in range(50):
+        m = 2 * n
+        f = rng.choice(len(F), m, p=area / area.sum())
+        u = rng.random((m, 2)); flip = u.sum(1) > 1; u[flip] = 1 - u[flip]
+        q = T[f, 0] + u[:, :1] * (T[f, 1] - T[f, 0]) + u[:, 1:] * (T[f, 2] - T[f, 0])
+        hi_ = np.minimum(hi, max(2 * lo, half.min() - poly.rmax))
+        alt = lo * (hi_ / lo) ** rng.random(m)
+        P = q + alt[:, None] * (cr[f] / area[f, None])
+        P = P[(np.abs(P / half).max(1) < 0.999) & ~poly.inside(P)]
+        out = np.concatenate([out, P])
+        if len(out) >= n:
+            break
+    return out[:n]
+
+
+def _rel_err(table, poly, P):
+    _, A, ok = table.field(P)
+    Ae = poly.field(P)[1]
+    return (np.linalg.norm(A - Ae, axis=1) / np.linalg.norm(Ae, axis=1))[ok], int((~ok).sum())
+
+
+def table_error(table, poly, n=300, bands=BANDS_KM, seed=0):
+    """Interpolation error of ``table`` against the exact ``poly``: {band label: {n, max, median, p99, n_missing}} of
+    the relative acceleration error |a_table - a_exact| / |a_exact| at n random points per altitude band (km above the
+    facets; default 0.1-1, 1-5, 5-20, 20-100, >100 m) inside the box, and ``box_faces``: the same on the faces of
+    the box (just inside), i.e. the size of the jump where the force model hands over to the exact polyhedron."""
+    rng = np.random.default_rng(seed)
+    rep = {}
+
+    def stats(e, miss):
+        return {"n": len(e), "n_missing": miss, "max": float(e.max()) if len(e) else np.nan,
+                "median": float(np.median(e)) if len(e) else np.nan, "p99": float(np.quantile(e, 0.99)) if len(e) else np.nan}
+    for lo, hi in zip(bands[:-1], bands[1:]):
+        label = f"{lo * 1e3:g}-{hi * 1e3:g} m" if np.isfinite(hi) else f">{lo * 1e3:g} m"
+        rep[label] = stats(*_rel_err(table, poly, _check_points(poly, n, lo, hi, table.half, rng)))
+    P = rng.uniform(-1, 1, (n, 3)) * table.half
+    ax = rng.integers(0, 3, n)
+    P[np.arange(n), ax] = rng.choice([-1, 1], n) * table.half[ax] * (1 - 1e-9)
+    rep["box_faces"] = stats(*_rel_err(table, poly, P[~poly.inside(P)]))
+    # the hand-over to the polyhedron next to the surface: points answered by the table with a face neighbour cell not
+    h = table.spacing
+    P = _check_points(poly, 20 * n, 1e-4, 6 * h, table.half, rng)
+    ok = table.field(P)[2]
+    edge = np.zeros(len(P), bool)
+    for k in range(3):
+        for s in (-1, 1):
+            Q = P.copy(); Q[:, k] += s * h
+            edge |= ~table.field(Q)[2]
+    P = P[ok & edge][:n]
+    rep["handover"] = stats(*_rel_err(table, poly, P))
+    return rep
+
+
+def tabulate(poly, spacing, half=None, n_check=300, bands=BANDS_KM, seed=0, threads=0, mixed=True, margin=0):
+    """Tabulate ``poly``'s gravity on a uniform Cartesian grid for constant-time evaluation (km, body frame);
+    returns a :class:`GravityTable` whose ``report`` holds the build cost and the measured interpolation error.
+
+    The potential U and its gradient are computed (one polyhedron evaluation) at every node of the dense grid of
+    ``spacing`` over the box [-hx, hx] x [-hy, hy] x [-hz, hz] (``half``: a number for a cube or (hx, hy, hz); default
+    2 rmax; e.g. a flat box (2.5 rmax, 2.5 rmax, 1.1 rmax) for material around the equator) and interpolated by tricubic Hermite
+    polynomials; the acceleration is the exact gradient of the interpolant (conservative, continuous).  The
+    mixed derivatives the Hermite cell needs are finite differences of the tabulated gradients (``mixed=False``:
+    zero, first-order accurate).  Memory 64 B x the number of nodes (2 hx / spacing + 1) (2 hy / spacing + 1) (2 hz / spacing + 1);
+    build time ~ nodes outside the body x facets (nodes inside are not evaluated).  Every cell with a node inside
+    the body, and ``margin`` more layers of cells, is unused: there, and outside the box, ParticleField uses what
+    it does without a table (its polyhedron).  The report's ``handover`` is the table's error in the usable cells
+    next to unused ones (the acceleration jump there)."""
+    half = np.broadcast_to(np.asarray(2.0 * poly.rmax if half is None else half, dtype=float), (3,)).copy()
+    if not (half > 0).all():
+        raise ValueError(f"half-widths must be positive, got {half}")
+    t0 = time.time()
+    core = _core.GravityTable.build(poly, float(spacing), tuple(half), int(threads), bool(mixed), int(margin))
+    build_s = time.time() - t0
+    import os
+    nthr = int(threads) or int(os.environ.get("OMP_NUM_THREADS", 0)) or os.cpu_count()
+    meta = {"mesh_hash": mesh_hash(poly), "n_facets": int(poly.n_facets)}
+    t = GravityTable(core, meta)
+    t.report = {"errors": table_error(t, poly, n_check, bands, seed) if n_check else {},
+                "build_s": build_s, "threads": nthr, "n_facets": int(poly.n_facets), "n_nodes": int(core.n_nodes),
+                "nbytes": int(core.nbytes), "n_evaluated": int(core.n_evaluated), "n_valid": int(core.n_valid), "margin": int(margin), "spacing_km": float(spacing), "half_km": list(core.half),
+                "rmax_km": float(poly.rmax), "mixed": bool(mixed)}
+    return t
+
+
 # ── particles ─────────────────────────────────────────────────────────────────
 
 def force_config(primary=True, secondary=True, sun_tide=True, srp=True, eclipse=True):
@@ -317,10 +475,19 @@ class ParticleField:
         flies on in the polyhedron's (finite, smooth) interior field until it meets the collision
         surface.  Use a coarse gravity mesh with a fine collision mesh (``_core.CollisionMesh``
         holds no gravity tables, so millions of facets are fine).
+    table : {0: GravityTable, 1: GravityTable} or None
+        Optional per-body precomputed gravity (:func:`tabulate`, built from that body's gravity mesh; checked):
+        inside the table's box it replaces the polyhedron (constant time per evaluation) wherever the
+        cell is usable (not in cells touching the surface); outside it the field is what it is without a table (exact, or the ``gravity="hybrid"``
+        expansion).  A body with a table has no solid-angle sum, so its starts-inside check and
+        impacts use its collision mesh (the gravity polyhedron's own facets unless ``collision`` gives one).
+        The table must come from this body's polyhedron (mesh hash checked) unless ``table_mesh_check=False``, which
+        only checks the GM: then the table can be built from a fine polyhedron while ``primary`` / ``secondary`` (the
+        fallback in the cells cut by the surface and outside the box) is a coarse, cheap one.
     """
 
     def __init__(self, binary, primary, secondary, sun=None, force=None, gravity="hybrid", exterior=None,
-                 k=2.0, tol=1e-8, blend=0.04, collision=None):
+                 k=2.0, tol=1e-8, blend=0.04, collision=None, table=None, table_mesh_check=True):
         """``gravity``: "hybrid" (default) — each body's exact polyhedron inside the switch radius
         r_in = k * rmax of its centre (rmax: the body's bounding radius), an exterior
         spherical-harmonic expansion fitted to the same polyhedron (error <= tol on the switch
@@ -347,6 +514,17 @@ class ParticleField:
                 raise ValueError(f"collision mesh given for body {b}, which has no gravity mesh")
             self.model.set_collision(b, M)
             self.collision[b] = M
+        self.table = {}
+        for b, T in dict(table or {}).items():
+            if b not in (0, 1):
+                raise ValueError("table keys must be 0 (primary) and 1 (secondary)")
+            if T is None:
+                continue
+            if (primary, secondary)[b] is None:
+                raise ValueError(f"table given for body {b}, which has no gravity mesh")
+            T.check((primary, secondary)[b], table_mesh_check)
+            self.model.set_table(b, T.core)
+            self.table[b] = T
         if gravity not in ("hybrid", "exact"):
             raise ValueError("gravity must be 'hybrid' or 'exact'")
         self.gravity = gravity
@@ -372,14 +550,19 @@ class ParticleField:
                     raise ValueError("r_in must be >= the expansion's reference (fit) radius")
                 self.model.set_exterior(int(b), sh, float(r_in), float(r_out))
 
-    def accel(self, et, r, cr_am=0.0):
+    def accel(self, et, r, cr_am=0.0, exact=False):
         """Acceleration (km/s^2) at inertial points r (n,3); also the solid-angle sums (of the
-        gravity meshes: 4 pi inside, 0 outside) and the shadow flag (0 lit, 1 primary's shadow, 2
-        secondary's; cast by the collision meshes)."""
+        gravity meshes: 4 pi inside, 0 outside; 0 where a table is used) and the shadow flag (0 lit, 1
+        primary's shadow, 2 secondary's; cast by the collision meshes).  ``exact``: ignore the gravity
+        tables (the polyhedron's own field), for checking them."""
         r = np.atleast_2d(np.asarray(r, dtype=float))
         et = np.broadcast_to(np.asarray(et, dtype=float), (len(r),)) - self.t_ref
         cram = np.broadcast_to(np.asarray(cr_am, dtype=float), (len(r),))
-        return self.model.accel(np.ascontiguousarray(et), r, np.ascontiguousarray(cram))
+        self.model.use_tables(not exact)
+        try:
+            return self.model.accel(np.ascontiguousarray(et), r, np.ascontiguousarray(cram))
+        finally:
+            self.model.use_tables(True)
 
     def integrate_span(self, et0, state0, et_start, et_end, cr_am, cfg=None):
         """Integrate each particle from its state at ``et0`` backward to ``et_start`` and forward

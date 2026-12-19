@@ -116,6 +116,8 @@ static void bind_particles(py::module_& m) {
         .def_property_readonly("n_vertices", &Polyhedron::nv)
         .def_property_readonly("n_facets", &Polyhedron::nf)
         .def_property_readonly("n_edges", &Polyhedron::ne)
+        .def_property_readonly("vertices", [](const Polyhedron& P) { return darr({(ssize_t)P.nv(), (ssize_t)3}, P.vertices().data()); })
+        .def_property_readonly("facets", [](const Polyhedron& P) { return iarr({(ssize_t)P.nf(), (ssize_t)3}, P.facets().data()); })
         .def_property_readonly("collision_mesh", &Polyhedron::collision_mesh, py::return_value_policy::reference_internal)
         .def("field", [](const Polyhedron& P, darr pts) {
             need_cols(pts, 3, "points");
@@ -180,6 +182,42 @@ static void bind_particles(py::module_& m) {
             return py::object(py::make_tuple(P, V, R));
         }, py::arg("t"));
 
+    py::class_<GravityTable>(m, "GravityTable",
+        "A polyhedron's potential and gradient on a dense uniform Cartesian grid (body frame, box of half-widths hx, hy, hz), "
+        "interpolated by tricubic Hermite polynomials; acceleration = gradient of the interpolant. "
+        "Use particles.tabulate to build, save and check one.")
+        .def(py::init([](std::array<int, 3> n, double h, double GM, darr dat, bool mixed, int margin) {
+            return GravityTable(n.data(), h, GM, tovec(dat), mixed, margin);
+        }), py::arg("n"), py::arg("spacing"), py::arg("GM"), py::arg("data"), py::arg("mixed") = true, py::arg("margin") = 0,
+        "n = (nx, ny, nz) (odd) nodes per axis; data (nx ny nz, 4) = U, ax, ay, az per node (x slowest; NaN = not tabulated)")
+        .def_static("build", [](const Polyhedron& P, double h, std::array<double, 3> half, int threads, bool mixed, int margin) {
+            py::gil_scoped_release rel;
+            return GravityTable::build(P, h, half.data(), threads, mixed, margin);
+        }, py::arg("poly"), py::arg("spacing"), py::arg("half"), py::arg("threads") = 0, py::arg("mixed") = true, py::arg("margin") = 0)
+        .def_property_readonly("margin", &GravityTable::margin)
+        .def_property_readonly("n_evaluated", &GravityTable::n_tab)
+        .def_property_readonly("n_valid", &GravityTable::n_valid)
+        .def_property_readonly("GM", &GravityTable::GM)
+        .def_property_readonly("n", [](const GravityTable& T) { return std::array<int, 3>{T.n(0), T.n(1), T.n(2)}; })
+        .def_property_readonly("spacing", &GravityTable::h)
+        .def_property_readonly("half", [](const GravityTable& T) { return std::array<double, 3>{T.half(0), T.half(1), T.half(2)}; })
+        .def_property_readonly("mixed", &GravityTable::mixed)
+        .def_property_readonly("n_nodes", &GravityTable::nodes)
+        .def_property_readonly("nbytes", &GravityTable::bytes)
+        .def_property_readonly("data", [](const GravityTable& T) { auto d = T.data4(); return darr({(ssize_t)T.nodes(), (ssize_t)4}, d.data()); })
+        .def("field", [](const GravityTable& T, darr pts) {
+            need_cols(pts, 3, "points");
+            ssize_t n = pts.shape(0);
+            darr U(n), A({n, (ssize_t)3});
+            py::array_t<bool> ok(n);
+            for (ssize_t i = 0; i < n; i++) {
+                bool o = T.field(pts.data() + 3*i, U.mutable_data() + i, A.mutable_data() + 3*i);
+                ok.mutable_data()[i] = o;
+                if (!o) { U.mutable_data()[i] = std::nan(""); for (int k = 0; k < 3; k++) A.mutable_data()[3*i+k] = std::nan(""); }
+            }
+            return py::make_tuple(U, A, ok);
+        }, py::arg("points"), "(U, acc, ok) at body-frame points (n,3); NaN and ok False outside the box or in an unused cell");
+
     py::class_<ForceConfig>(m, "ForceConfig")
         .def(py::init<>())
         .def_readwrite("primary", &ForceConfig::primary)
@@ -212,6 +250,16 @@ static void bind_particles(py::module_& m) {
             if (body < 0 || body > 1) throw std::invalid_argument("body must be 0 or 1");
             fm.set_collision(body, p ? &p->collision_mesh() : nullptr);
         }, py::arg("body"), py::arg("mesh"), py::keep_alive<1, 3>())
+        .def("set_table", [](ForceModel& fm, int body, const GravityTable* t) {
+            if (body < 0 || body > 1) throw std::invalid_argument("body must be 0 or 1");
+            fm.set_table(body, t);
+        }, py::arg("body"), py::arg("table"), py::keep_alive<1, 3>(),
+        "Body 0/1's gravity from this GravityTable inside its box (None: none). The inside test "
+        "is then the collision mesh's, not the solid-angle sum.")
+        .def("counts", [](const ForceModel& fm) { long c[3]; fm.counts(c); return py::make_tuple(c[0], c[1], c[2]); },
+             "(table, unused cell inside the box, outside the box): gravity evaluations of bodies with a table")
+        .def("reset_counts", &ForceModel::reset_counts)
+        .def("use_tables", &ForceModel::use_tables, py::arg("on"), "False: ignore the tables (exact polyhedron), for checking")
         .def_property_readonly("tmin", &ForceModel::tmin)
         .def_property_readonly("tmax", &ForceModel::tmax)
         .def("accel", [](const ForceModel& fm, darr t, darr r, darr cram) {

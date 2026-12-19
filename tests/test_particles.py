@@ -705,3 +705,279 @@ def test_collision_mesh_for_eclipses_and_python_api():
         tp.ParticleField(bt, Ps[0], None, None, tp.force_config(sun_tide=False, srp=False), gravity="exact", collision={1: cm})
     with pytest.raises(ValueError):
         tp.ParticleField(bt, Ps[0], Ps[1], None, tp.force_config(sun_tide=False, srp=False), gravity="exact", collision={2: cm})
+
+
+# ── precomputed gravity table ─────────────────────────────────────────────────
+
+_TAB = {}
+
+
+def _tab_body(subdiv=2):
+    """A bumpy 0.4 km body (a few hundred facets) and its tables, cached: spacing -> table."""
+    if subdiv not in _TAB:
+        V, F = bumpy(subdiv, 0.12)
+        V = V * 0.4
+        V = V - fmesh.mass_properties(V, F)[1]
+        _TAB[subdiv] = (core.Polyhedron(V, F, 3.5e-8), {})
+    return _TAB[subdiv]
+
+
+def _table(h, subdiv=2, half=(0.6, 0.6, 0.55), **kw):
+    P, cache = _tab_body(subdiv)
+    key = (h, half, tuple(sorted(kw.items())))
+    if key not in cache:
+        cache[key] = tp.tabulate(P, h, half=half, n_check=150, **kw)
+    return P, cache[key]
+
+
+def _spin(P, w, span, table=None, collision=None):
+    t = np.arange(0, span + 1, 60.0)
+    q = np.stack([np.cos(w * t / 2), 0 * t, 0 * t, np.sin(w * t / 2)], 1)
+    T = core.HermiteTable(t, np.zeros((len(t), 3)), np.zeros((len(t), 3)), q, np.tile([0, 0, w], (len(t), 1)))
+    fm = core.ForceModel(P, None, T, None, None, tp.force_config(secondary=False, sun_tide=False, srp=False))
+    if table is not None:
+        fm.set_table(0, table.core)
+    if collision is not None:
+        fm.set_collision(0, collision)
+    return fm
+
+
+def test_gravity_table_error_bands_and_convergence():
+    P, T = _table(0.02)
+    rep = T.report["errors"]
+    assert set(rep) >= {"0.1-1 m", "1-5 m", "5-20 m", "20-100 m", ">100 m", "box_faces"}
+    assert T.report["n_nodes"] == T.n_nodes and np.allclose(T.half, [0.6, 0.6, 0.56])
+    # an independent sample stays within a small multiple of the reported maxima
+    ind = tp.table_error(T, P, n=150, seed=7)
+    assert rep["0.1-1 m"]["n"] == 0 and rep["0.1-1 m"]["n_missing"] > 0       # cells cut by the surface are not tabulated
+    assert rep[">100 m"]["n_missing"] == 0
+    for k, v in ind.items():
+        if v["n"] > 20:
+            assert v["max"] < 4 * rep[k]["max"] + 1e-7, (k, v, rep[k])
+    assert rep["handover"]["n"] > 20 and rep["handover"]["max"] < 1e-2
+    # cubic Hermite: halving the spacing divides the error by ~8 away from the facets, and clearly helps near them
+    _, T2 = _table(0.01)
+    for k in ("20-100 m", ">100 m"):
+        assert T2.report["errors"][k]["median"] < rep[k]["median"] / 4, (k, rep[k], T2.report["errors"][k])
+    assert T2.report["errors"]["handover"]["median"] < rep["handover"]["median"] / 2
+    assert T2.report["errors"]["5-20 m"]["median"] < 1e-3 and T2.report["errors"][">100 m"]["max"] < 1e-4
+    # no node inside the body is evaluated; a margin of one more layer of cells lowers the hand-over error
+    assert T.report["n_evaluated"] < T.report["n_nodes"] and T.report["n_valid"] <= T.report["n_evaluated"]
+    _, Tm = _table(0.02, margin=1)
+    assert Tm.report["n_valid"] < T.report["n_valid"] and Tm.report["errors"]["handover"]["median"] < rep["handover"]["median"]
+
+
+def test_gravity_table_continuity_across_cell_faces_and_mixed_derivatives():
+    P, T = _table(0.02)
+    rng = np.random.default_rng(4)
+    h = T.spacing
+    pts = rng.uniform(-0.55, 0.55, (400, 3))
+    pts = pts[~P.inside(pts)]
+    for ax in range(3):
+        q = pts.copy()
+        q[:, ax] = (np.floor(q[:, ax] / h) + 1) * h              # on a cell face
+        eps = 1e-9
+        lo, hi = q.copy(), q.copy()
+        lo[:, ax] -= eps; hi[:, ax] += eps
+        Ul, Al, ok1 = T.field(lo); Uh, Ah, ok2 = T.field(hi)
+        ok = ok1 & ok2
+        assert ok.sum() > 100
+        scale = np.linalg.norm(Al[ok], axis=1)
+        assert (np.abs(Uh - Ul)[ok] < 5 * eps * scale).all()          # U continuous (to the 2 eps of travel)
+        assert (np.linalg.norm(Ah - Al, axis=1)[ok] / scale).max() < 1e-6          # acceleration continuous across the face
+    # the acceleration is the gradient of the interpolated U
+    q = T.field(pts)[0] == T.field(pts)[0]
+    q = pts[q][:50]
+    d = 1e-6
+    for k in range(3):
+        e = np.zeros(3); e[k] = d
+        g = (T.field(q + e)[0] - T.field(q - e)[0]) / (2 * d)
+        assert np.allclose(g, T.field(q)[1][:, k], rtol=1e-5, atol=1e-9 * np.abs(T.field(q)[1]).max())
+    # mixed derivatives from the tabulated gradients are what makes it third-order: without them it is far worse
+    _, T0 = _table(0.02, mixed=False)
+    assert T0.report["errors"][">100 m"]["median"] > 5 * T.report["errors"][">100 m"]["median"]
+
+
+def test_gravity_table_jacobi_constant():
+    """The interpolated potential is a smooth function and the acceleration its exact gradient: the Jacobi constant of
+    the interpolated system is conserved to the integrator's error on a field whose acceleration is only continuous (~1e-9 over a day, asserted < 1e-8; the exact field's Jacobi constant
+    drifts by the interpolation error, ~1e-5 here, which is the table's accuracy, not a conservation failure)."""
+    P, T = _table(0.01)
+    w = 7.7e-4
+    fm = _spin(P, w, 2 * 86400.0, T)
+    r0, i = 0.56, np.radians(20)
+    vc = np.sqrt(P.GM / r0)
+    y0 = np.array([[r0, 0, 0, 0, vc * np.cos(i), vc * np.sin(i)], [0, -0.55, 0.05, np.sqrt(P.GM / 0.55), 0, 0.0]])
+    d = core.integrate_particles(fm, np.zeros(2), y0, np.full(2, 86400.0), np.zeros(2), tp.integ_config(r_escape=1e3))
+    for k in range(2):
+        sl = slice(d["offsets"][k], d["offsets"][k + 1])
+        th = w * d["et"][sl]; c, sn = np.cos(th), np.sin(th)
+        y = d["state"][sl]
+        rb = np.stack([c * y[:, 0] + sn * y[:, 1], -sn * y[:, 0] + c * y[:, 1], y[:, 2]], 1)
+        Ut, _, ok = T.field(rb)
+        m = np.argmax(~ok) if (~ok).any() else len(ok)             # while it is in the box
+        assert d["fate"][k] == 0 and m > 50
+        sl, y, Ut, rb = slice(sl.start, sl.start + m), y[:m], Ut[:m], rb[:m]
+        J = 0.5 * np.sum(y[:, 3:] ** 2, 1) - w * (y[:, 0] * y[:, 4] - y[:, 1] * y[:, 3]) - Ut
+        assert np.abs(J / J[0] - 1).max() < 1e-8, np.abs(J / J[0] - 1).max()
+        Je = jacobi(P, w, d["et"][sl], y)
+        assert np.abs(Je / Je[0] - 1).max() > 1e-8            # the exact field's J is not conserved by the table's flow
+
+
+def test_gravity_table_surface_skimming_trajectories_vs_exact():
+    P, T = _table(0.01)
+    w = 0.995 * np.sqrt(P.GM / 0.4 ** 3)
+    n = 24
+    fm_t, fm_e = _spin(P, w, 4 * 3600.0, T), _spin(P, w, 4 * 3600.0)
+    cfg = tp.integ_config(r_escape=1e3)
+    rng = np.random.default_rng(1)
+    u = rng.normal(size=(n, 3)); u[:, 2] *= 0.1; u /= np.linalg.norm(u, axis=1)[:, None]
+    r = np.array([P.collision_mesh.segment_hit(np.zeros((1, 3)), (2 * x)[None])[1][0] @ x for x in u])
+    p0 = u * (r + 1e-4)[:, None]                                      # 0.1 m above the surface
+    y0 = np.c_[p0, 1e-5 * rng.normal(size=(n, 3)) + np.cross([0, 0, w], p0)]
+    t1 = np.full(n, 3 * 3600.0)
+    a = core.integrate_particles(fm_t, np.zeros(n), y0, t1, np.zeros(n), cfg)
+    b = core.integrate_particles(fm_e, np.zeros(n), y0, t1, np.zeros(n), cfg)
+    assert (a["fate"] == b["fate"]).all()                            # impacts and survivors agree
+    alive = np.where(a["fate"] == 0)[0]
+    assert len(alive) >= 2
+    for k in alive:                                                   # km: ~ metres after 3 h at 10 m spacing, 80 m facets
+        assert np.linalg.norm(a["state"][a["offsets"][k + 1] - 1, :3] - b["state"][b["offsets"][k + 1] - 1, :3]) < 0.01
+    imp = a["fate"] == 1
+    assert np.median(np.abs(a["fate_et"][imp] - b["fate_et"][imp])) < 5.0
+    assert (a["n_reject"] <= a["n_steps"] * 2 + 5).all() and (a["fate"][a["n_steps"] > 0] >= 0).all()
+
+
+def test_gravity_table_in_the_force_model_and_python_api():
+    P, T = _table(0.02, half=(0.6, 0.6, 0.55))
+    t0 = np.zeros(1)
+    fm_t, fm_e = _spin(P, 0.0, 1.1e5, T), _spin(P, 0.0, 1.1e5)
+    # the exterior fallback works through every face of the box: the jump is the interpolation error
+    hx = T.half
+    for ax in range(3):
+        for sgn in (-1, 1):
+            q = np.array([0.1, 0.07, -0.05]) * 0.0
+            q[(ax + 1) % 3], q[(ax + 2) % 3] = 0.12, -0.2
+            lo, hi = q.copy(), q.copy()
+            lo[ax] = sgn * (hx[ax] - 1e-7); hi[ax] = sgn * (hx[ax] + 1e-7)
+            if (np.abs(lo) > hx).any() and not np.isclose(np.abs(lo[ax]), hx[ax]):
+                continue
+            al = fm_t.accel(t0, lo[None], t0)[0][0]
+            ah = fm_t.accel(t0, hi[None], t0)[0][0]
+            ae = fm_e.accel(t0, hi[None], t0)[0][0]
+            assert np.allclose(ah, ae, rtol=1e-14)                       # outside: exactly the polyhedron
+            assert np.linalg.norm(al - ah) / np.linalg.norm(ah) < 1e-4
+    # a particle leaving the box and coming back (both ways through the faces) matches the exact field
+    y0 = np.array([[0.56, 0.0, 0.0, 0.0, 1.15 * np.sqrt(P.GM / 0.56), 0.0]])   # apoapsis ~1.0 km: leaves the box and returns
+    cfg = tp.integ_config(r_escape=1e3)
+    a = core.integrate_particles(fm_t, t0, y0, np.array([6e4]), t0, cfg)
+    b = core.integrate_particles(fm_e, t0, y0, np.array([6e4]), t0, cfg)
+    assert a["fate"][0] == 0 and np.abs(a["state"][-1, :3] - b["state"][-1, :3]).max() < 1e-4
+    assert (np.abs(b["state"][:, :3]).max(0) > hx).any()                       # it did leave the box
+    # impact and the inside test come from the collision mesh
+    y = np.array([[0.9, 0.0, 0.0, -2e-4, 0.0, 0.0], [0.05, 0.02, 0.0, 0.0, 0.0, 0.0]])
+    a = core.integrate_particles(fm_t, np.zeros(2), y, np.full(2, 1e5), np.zeros(2), cfg)
+    b = core.integrate_particles(fm_e, np.zeros(2), y, np.full(2, 1e5), np.zeros(2), cfg)
+    assert list(a["fate"]) == list(b["fate"]) == [1, 4]
+    assert abs(a["fate_et"][0] - b["fate_et"][0]) < 5.0 and np.abs(a["fate_site"][0] - b["fate_site"][0]).max() < 2e-3
+    # launches (integrate_span) through the table
+    p = P.collision_mesh.segment_hit(np.zeros((1, 3)), np.array([[0.9, 0.2, 0.1]]))[1][0]
+    y = np.array([np.r_[p * 1.0005, 0.0, 0.0, 2e-5]])
+    s = core.integrate_particles_span(fm_t, np.array([5e3]), y, np.zeros(1), np.array([1e4]), np.zeros(1), cfg)
+    assert s["origin"][0] == 1
+    # a separate collision mesh with a table
+    Vf, Ff = bumpy(4, 0.12)
+    Cf = core.CollisionMesh((Vf * 0.4) - fmesh.mass_properties(Vf * 0.4, Ff)[1] * 0, Ff)
+    fm_c = _spin(P, 0.0, 1.1e5, T, Cf)
+    assert fm_c.accel(t0, np.array([[0.5, 0.1, 0.0]]), t0)[1][0] == 0.0
+
+
+def test_gravity_table_save_load_and_mismatch(tmp_path):
+    P, T = _table(0.02)
+    path = tmp_path / "t.npz"
+    T.save(path)
+    T2 = tp.GravityTable.load(path, P)
+    pts = np.random.default_rng(2).uniform(-0.5, 0.5, (200, 3))
+    pts = pts[~P.inside(pts)]
+    for x, y in zip(T.field(pts), T2.field(pts)):
+        np.testing.assert_array_equal(x, y)
+    assert T2.meta["mesh_hash"] == T.meta["mesh_hash"] and T2.meta["version"] == tp.TABLE_VERSION
+    Q, _ = _tab_body(1)
+    with pytest.raises(ValueError):
+        tp.GravityTable.load(path, Q)
+    V, F = bumpy(2, 0.12)
+    with pytest.raises(ValueError):
+        tp.GravityTable.load(path, core.Polyhedron(V * 0.4, F, 3.6e-8))      # same shape (shifted COM aside), other GM
+    sim, res = small_binary(order=2, t_final=1800.0)
+    bt = tp.BinaryTrajectory.from_results(res, et0=1000.0)
+    Vs = [icosphere(2, 1.0, ax)[0] for ax in [(0.4, 0.38, 0.34), (0.09, 0.07, 0.06)]]
+    Fs = icosphere(2, 1.0)[1]
+    Ps = [core.Polyhedron(v, Fs, 1.0e-9) for v in Vs]
+    Tb = tp.tabulate(Ps[0], 0.02, half=(1.0, 1.0, 0.6), n_check=0)
+    f = tp.ParticleField(bt, Ps[0], Ps[1], None, tp.force_config(sun_tide=False, srp=False), gravity="exact", table={0: Tb, 1: None})
+    f0 = tp.ParticleField(bt, Ps[0], Ps[1], None, tp.force_config(sun_tide=False, srp=False), gravity="exact")
+    pa, Ra, _, _ = bt.interpolate(bt.et[:1])
+    pts = pa[0] + np.array([[0.6, 0.1, 0.05], [0.3, 0.5, 0.0]]) @ Ra[0].T
+    a_t = f.accel(bt.et[0], pts)[0]
+    a_e = f.accel(bt.et[0], pts, exact=True)[0]
+    np.testing.assert_array_equal(a_e, f0.accel(bt.et[0], pts)[0])
+    assert np.abs(a_t - a_e).max() < 1e-3 * np.abs(a_e).max()
+    with pytest.raises(ValueError):
+        tp.ParticleField(bt, Ps[0], Ps[1], None, tp.force_config(sun_tide=False, srp=False), gravity="exact", table={1: Tb})
+    with pytest.raises(ValueError):
+        tp.ParticleField(bt, Ps[0], Ps[1], None, tp.force_config(sun_tide=False, srp=False), gravity="exact", table={2: Tb})
+
+
+def test_surface_cells_fall_back_and_fine_table_with_coarse_fallback(tmp_path):
+    P, T = _table(0.02)
+    Vc, Fc = bumpy(1, 0.12)                                           # a coarser mesh of the same body (same GM)
+    Vf, Ff = _tab_body(2)[0].vertices, _tab_body(2)[0].facets
+    Pc = core.Polyhedron(Vc * 0.4 - fmesh.mass_properties(Vc * 0.4, Fc)[1] * 0, Fc, 3.5e-8)
+    t0 = np.zeros(1)
+    # surface cells fall back to the polyhedron: exactly its field there, the table's elsewhere
+    fm = _spin(P, 0.0, 1e4, T)
+    near = P.collision_mesh.segment_hit(np.zeros((1, 3)), np.array([[0.9, 0.2, 0.1]]))[1][0] * 1.0003     # 0.1 m-ish above the surface
+    far = np.array([[0.55, 0.2, 0.1]])
+    fm.reset_counts()
+    a_near = fm.accel(t0, near[None], t0)[0][0]
+    assert fm.counts() == (0, 1, 0) and np.array_equal(a_near, P.field(near[None])[1][0])
+    fm.accel(t0, far, t0)
+    fm.accel(t0, np.array([[0.9, 0.9, 0.1]]), t0)
+    assert fm.counts() == (1, 1, 1)
+    # the table of the fine mesh for a body whose polyhedron is coarse: refused unless asked for; the GM must match
+    with pytest.raises(ValueError):
+        T.check(Pc)
+    T.check(Pc, mesh=False)
+    path = tmp_path / "fine.npz"
+    T.save(path)
+    with pytest.raises(ValueError):
+        tp.GravityTable.load(path, Pc)
+    tp.GravityTable.load(path, Pc, mesh=False)
+    with pytest.raises(ValueError):
+        T.check(core.Polyhedron(Vc * 0.4, Fc, 3.6e-8), mesh=False)
+    # flight: table cells from the fine mesh, fallback from the coarse mesh, collisions on the fine one
+    w = 0.3 * np.sqrt(P.GM / 0.4 ** 3)
+    fm_c = _spin(Pc, w, 4e4, T, P.collision_mesh)
+    fm_e = _spin(P, w, 4e4)
+    y0 = np.array([[0.55, 0.0, 0.0, 0.0, 0.9 * np.sqrt(P.GM / 0.55), 0.0], [0.0, -0.5, 0.2, 0.9 * np.sqrt(P.GM / 0.5), 0.0, 0.0]])
+    cfg = tp.integ_config(r_escape=1e3)
+    a = core.integrate_particles(fm_c, np.zeros(2), y0, np.full(2, 3e4), np.zeros(2), cfg)
+    b = core.integrate_particles(fm_e, np.zeros(2), y0, np.full(2, 3e4), np.zeros(2), cfg)
+    assert list(a["fate"]) == list(b["fate"])
+    for k in range(2):
+        if a["fate"][k] == 0:
+            assert np.linalg.norm(a["state"][a["offsets"][k + 1] - 1, :3] - b["state"][b["offsets"][k + 1] - 1, :3]) < 0.02
+    # ParticleField: the coarse polyhedron + fine table needs table_mesh_check=False
+    sim, res = small_binary(order=2, t_final=600.0)
+    bt = tp.BinaryTrajectory.from_results(res, et0=1000.0)
+    Fs = icosphere(2, 1.0)[1]
+    Pa = core.Polyhedron(icosphere(2, 1.0, (0.4, 0.38, 0.34))[0], Fs, 1.0e-9)
+    Pb = core.Polyhedron(icosphere(2, 1.0, (0.09, 0.07, 0.06))[0], Fs, 1.0e-9)
+    Pa_fine = core.Polyhedron(icosphere(3, 1.0, (0.4, 0.38, 0.34))[0], icosphere(3, 1.0)[1], 1.0e-9)
+    Tf = tp.tabulate(Pa_fine, 0.04, half=(1.0, 1.0, 0.6), n_check=0)
+    cfgf = tp.force_config(sun_tide=False, srp=False)
+    with pytest.raises(ValueError):
+        tp.ParticleField(bt, Pa, Pb, None, cfgf, gravity="exact", table={0: Tf})
+    f = tp.ParticleField(bt, Pa, Pb, None, cfgf, gravity="exact", table={0: Tf}, table_mesh_check=False,
+                         collision={0: Pa_fine.collision_mesh})
+    assert f.table[0] is Tf

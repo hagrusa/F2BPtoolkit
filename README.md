@@ -443,6 +443,52 @@ inside the gravity mesh, it flies on in the polyhedron's interior field (smooth,
 continuous with the outside one), and impacts when it reaches the collision surface. `accel`'s
 solid-angle sums refer to the gravity mesh.
 
+### Precomputed gravity table
+
+The polyhedron costs time proportional to its facet count (about 4 ms at 50k facets). A body's gravity is
+static in its own frame, so away from the surface it can be tabulated once on a uniform Cartesian grid and
+interpolated in constant time (a fraction of a microsecond). Meant for a fast, crude first fit that is then
+refined with the exact polyhedron:
+
+```python
+tab = tp.tabulate(PA_fine, spacing=0.005, half=(1.1, 1.1, 0.55))   # km; box half-widths x, y, z in the body frame
+print(tab.report["errors"], tab.report["build_s"], tab.nbytes / 1e6)  # measured error by altitude band, cost
+tab.save("primary_gravity.npz")                                  # mesh hash, GM, spacing, version inside
+tab = tp.GravityTable.load("primary_gravity.npz", PA_fine)       # refuses a table of another mesh / GM
+field = tp.ParticleField(binary, PA_coarse, PB, sun, table={0: tab}, table_mesh_check=False,
+                         collision={0: CA_fine})
+field.accel(et, r, exact=True)                                   # the polyhedron only, to check
+```
+
+The grid holds the potential U and its gradient at every node outside the body (one polyhedron evaluation
+each, OpenMP) and each cell is the tricubic Hermite polynomial of that data, so U is C1 and the acceleration
+is its exact gradient: conservative (the Jacobi constant of the interpolated system is conserved) and
+continuous across cells, though its derivative jumps at cell faces. The mixed derivatives the cell needs are
+finite differences of the tabulated gradients (one-sided next to the body); without them (`mixed=False`) the
+interpolation is only first-order accurate.
+
+Every cell with a node inside the body (plus `margin` more layers of cells, default 0) is unused, as is
+everything outside the box (any face; the box need not be a cube: a flat box, wide in x and y and a little
+beyond the poles in z, saves most of the memory for material around a spinning body). There the force model
+does what it does without a table: the body's polyhedron, or the `gravity="hybrid"` expansion if that is on.
+So a particle skimming the surface is flown on the polyhedron and the table pays off above it; the table's
+error at the hand-over is `report["errors"]["handover"]`. A body with a table has no solid-angle sum, so its
+inside/impact tests use its collision mesh (its own polyhedron's facets unless `collision` gives another).
+
+The table may be built from a fine polyhedron while the force model's polyhedron for that body, the
+fallback in the surface cells and outside the box, is a coarse, cheap one: pass `table_mesh_check=False`
+(only the GM must match; otherwise the mesh hash must). The two fields then differ at the hand-over by
+the difference of the meshes.
+
+Memory is 64 B per node in RAM (32 B in the file) for the whole box; build time is about nodes outside the
+body x facets x 30 ns / threads. The table is good to about 1e-4 at the hand-over and 1e-6 farther out, so
+the integrator does not need its default tolerances with it, nor does the exact polyhedron for a crude fit.
+The absolute tolerances (`atol_pos`, `atol_vel`) bind first, then `herm_tol` (the dense-output accuracy of the
+saved samples): `integ_config(rtol=1e-8, atol_pos=1e-6, atol_vel=1e-9, herm_tol=1e-3)` took about a tenth of the
+steps and evaluations of the defaults at no loss of accuracy against the exact polyhedron (without `herm_tol`,
+about a fifth); `rtol` alone, or looser than this, buys little or costs accuracy. `herm_tol=1e-3` means the
+saved samples interpolate only to about a metre.
+
 ### Faster binary integration
 
 The mutual potential is now evaluated from precomputed tables of its terms, which takes about

@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <algorithm>
 #include <limits>
+#include <unordered_set>
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -418,14 +419,155 @@ void Polyhedron::field(const double p[3], double* U, double a[3], double* omega)
         double num = dot3(r1, c);
         double den = r1[3]*r2[3]*r3[3] + r1[3]*dot3(r2, r3) + r2[3]*dot3(r3, r1) + r3[3]*dot3(r1, r2);
         double w = 2. * std::atan2(num, den);
+        om += w;
         double v[3]; symvec(&Fd_[6*f], r1, v);
         uf += w * dot3(r1, v);
         af[0] += w*v[0]; af[1] += w*v[1]; af[2] += w*v[2];
-        om += w;
     }
     if (U) *U = 0.5 * Gsig_ * (ue - uf);
     if (a) for (int k = 0; k < 3; k++) a[k] = Gsig_ * (-ae[k] + af[k]);
     if (omega) *omega = om;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// GravityTable
+// ─────────────────────────────────────────────────────────────────────────────
+
+GravityTable::GravityTable(const int nn[3], double h, double GM, std::vector<double> dat, bool mixed, int margin)
+    : h_(h), GM_(GM), mixed_(mixed), margin_(margin) {
+    for (int m = 0; m < 3; m++) n_[m] = nn[m];
+    const long n[3] = {n_[0], n_[1], n_[2]};
+    if (n[0] < 3 || n[1] < 3 || n[2] < 3 || n[0] % 2 == 0 || n[1] % 2 == 0 || n[2] % 2 == 0 || !(h > 0.) || dat.size() != 4 * nodes() || margin < 0)
+        throw std::invalid_argument("GravityTable: need odd n >= 3 per axis, h > 0, margin >= 0 and n0 n1 n2 x 4 data");
+    d_.assign(8 * nodes(), std::nan(""));
+    auto idx = [&](long i, long j, long k) { return ((size_t)i * n[1] + (size_t)j) * n[2] + (size_t)k; };
+    auto fin = [&](long i, long j, long k) { return std::isfinite(dat[4 * idx(i, j, k)]); };
+    // gradient component c (1..3) at node (i, j, k)
+    auto g = [&](int c, long i, long j, long k) { return dat[4 * idx(i, j, k) + c]; };
+    #pragma omp parallel for schedule(static)
+    for (long i = 0; i < n[0]; i++) for (long j = 0; j < n[1]; j++) for (long k = 0; k < n[2]; k++) {
+        size_t q = idx(i, j, k);
+        if (!fin(i, j, k)) continue;                              // inside the body: not tabulated
+        bool ok = true;                                           // no unusable node within `margin` cells
+        for (long a = std::max(0L, i - margin); a <= std::min(n[0] - 1, i + margin) && ok; a++)
+            for (long b = std::max(0L, j - margin); b <= std::min(n[1] - 1, j + margin) && ok; b++)
+                for (long c = std::max(0L, k - margin); c <= std::min(n[2] - 1, k + margin) && ok; c++) ok = fin(a, b, c);
+        if (!ok) continue;
+        for (int c = 0; c < 4; c++) d_[8*q + c] = dat[4*q + c];
+        if (!mixed) { for (int c = 4; c < 8; c++) d_[8*q + c] = 0.; continue; }
+        // neighbours along each axis: the central ones, or one-sided where one is not tabulated
+        long p[3] = {i, j, k}, lo[3], hi[3];
+        bool good = true;
+        for (int m = 0; m < 3; m++) {
+            long a[3] = {i, j, k}, b[3] = {i, j, k};
+            a[m] = p[m] - 1; b[m] = p[m] + 1;
+            lo[m] = (a[m] >= 0 && fin(a[0], a[1], a[2])) ? a[m] : p[m];
+            hi[m] = (b[m] < n[m] && fin(b[0], b[1], b[2])) ? b[m] : p[m];
+            if (lo[m] == hi[m]) good = false;
+        }
+        if (!good) continue;
+        double dl[3] = {(hi[0]-lo[0]) * h, (hi[1]-lo[1]) * h, (hi[2]-lo[2]) * h};
+        double dxfy = (g(2, hi[0], j, k) - g(2, lo[0], j, k)) / dl[0], dyfx = (g(1, i, hi[1], k) - g(1, i, lo[1], k)) / dl[1];
+        double dxfz = (g(3, hi[0], j, k) - g(3, lo[0], j, k)) / dl[0], dzfx = (g(1, i, j, hi[2]) - g(1, i, j, lo[2])) / dl[2];
+        double dyfz = (g(3, i, hi[1], k) - g(3, i, lo[1], k)) / dl[1], dzfy = (g(2, i, j, hi[2]) - g(2, i, j, lo[2])) / dl[2];
+        d_[8*q + 4] = 0.5 * (dxfy + dyfx);
+        d_[8*q + 5] = 0.5 * (dxfz + dzfx);
+        d_[8*q + 6] = 0.5 * (dyfz + dzfy);
+        // d3U/dxdydz: the mean of the second differences of one gradient component whose corners are tabulated
+        double s = 0.; int ns = 0;
+        if (fin(i, hi[1], hi[2]) && fin(i, hi[1], lo[2]) && fin(i, lo[1], hi[2]) && fin(i, lo[1], lo[2])) {
+            s += (g(1, i, hi[1], hi[2]) - g(1, i, hi[1], lo[2]) - g(1, i, lo[1], hi[2]) + g(1, i, lo[1], lo[2])) / (dl[1] * dl[2]); ns++; }
+        if (fin(hi[0], j, hi[2]) && fin(hi[0], j, lo[2]) && fin(lo[0], j, hi[2]) && fin(lo[0], j, lo[2])) {
+            s += (g(2, hi[0], j, hi[2]) - g(2, hi[0], j, lo[2]) - g(2, lo[0], j, hi[2]) + g(2, lo[0], j, lo[2])) / (dl[0] * dl[2]); ns++; }
+        if (fin(hi[0], hi[1], k) && fin(hi[0], lo[1], k) && fin(lo[0], hi[1], k) && fin(lo[0], lo[1], k)) {
+            s += (g(3, hi[0], hi[1], k) - g(3, hi[0], lo[1], k) - g(3, lo[0], hi[1], k) + g(3, lo[0], lo[1], k)) / (dl[0] * dl[1]); ns++; }
+        if (!ns) { for (int c = 4; c < 7; c++) d_[8*q + c] = std::nan(""); continue; }
+        d_[8*q + 7] = s / ns;
+    }
+}
+
+size_t GravityTable::n_tab() const { size_t c = 0; for (size_t q = 0; q < nodes(); q++) c += std::isfinite(d_[8*q]); return c; }
+size_t GravityTable::n_valid() const { size_t c = 0; for (size_t q = 0; q < nodes(); q++) c += std::isfinite(d_[8*q + 4]); return c; }
+
+bool GravityTable::in_box(const double p[3]) const {
+    for (int m = 0; m < 3; m++) { double x = p[m] / h_ + 0.5 * (n_[m] - 1); if (!(x >= 0. && x <= n_[m] - 1)) return false; }
+    return true;
+}
+
+std::vector<double> GravityTable::data4() const {
+    std::vector<double> o(4 * nodes());
+    for (size_t q = 0; q < nodes(); q++) for (int c = 0; c < 4; c++) o[4*q + c] = d_[8*q + c];
+    return o;
+}
+
+bool GravityTable::field(const double p[3], double* U, double a[3]) const {
+    double x[3]; long c[3];
+    for (int m = 0; m < 3; m++) {
+        x[m] = p[m] / h_ + 0.5 * (n_[m] - 1);
+        double fl = std::floor(x[m]);
+        if (!(fl >= 0. && fl <= n_[m] - 2)) return false;
+        c[m] = (long)fl; x[m] -= fl;
+    }
+    const double* D[8];
+    for (int q = 0; q < 8; q++) {
+        D[q] = &d_[8 * (((size_t)(c[0] + (q >> 2 & 1)) * n_[1] + (size_t)(c[1] + (q >> 1 & 1))) * n_[2] + (size_t)(c[2] + (q & 1)))];
+        if (!std::isfinite(D[q][4])) return false;
+    }
+    // 1-D Hermite bases per axis: B[node 0/1][value, derivative], dB their d/dt
+    double B[3][2][2], dB[3][2][2];
+    for (int m = 0; m < 3; m++) {
+        double t = x[m], t2 = t*t, t3 = t2*t;
+        B[m][0][0] = 2*t3 - 3*t2 + 1;  B[m][1][0] = -2*t3 + 3*t2;
+        B[m][0][1] = h_ * (t3 - 2*t2 + t); B[m][1][1] = h_ * (t3 - t2);
+        dB[m][0][0] = 6*t2 - 6*t;      dB[m][1][0] = -6*t2 + 6*t;
+        dB[m][0][1] = h_ * (3*t2 - 4*t + 1); dB[m][1][1] = h_ * (3*t2 - 2*t);
+    }
+    // D: U ax ay az fxy fxz fyz fxyz = f^(000) f^(100) f^(010) f^(001) f^(110) f^(101) f^(011) f^(111)
+    static const int AL[8][3] = {{0,0,0},{1,0,0},{0,1,0},{0,0,1},{1,1,0},{1,0,1},{0,1,1},{1,1,1}};
+    double u = 0., g[3] = {0., 0., 0.};
+    for (int q = 0; q < 8; q++) {
+        int ia = q >> 2 & 1, ib = q >> 1 & 1, ic = q & 1;
+        for (int d = 0; d < 8; d++) {
+            double bx = B[0][ia][AL[d][0]], by = B[1][ib][AL[d][1]], bz = B[2][ic][AL[d][2]], v = D[q][d];
+            u += v * bx * by * bz;
+            g[0] += v * dB[0][ia][AL[d][0]] * by * bz;
+            g[1] += v * bx * dB[1][ib][AL[d][1]] * bz;
+            g[2] += v * bx * by * dB[2][ic][AL[d][2]];
+        }
+    }
+    if (U) *U = u;
+    for (int m = 0; m < 3; m++) a[m] = g[m] / h_;
+    return true;
+}
+
+GravityTable GravityTable::build(const Polyhedron& P, double h, const double half[3], int threads, bool mixed, int margin) {
+    if (!(h > 0.) || !(half[0] > 0.) || !(half[1] > 0.) || !(half[2] > 0.)) throw std::invalid_argument("GravityTable::build: bad arguments");
+    long cn[3], n[3];
+    for (int m = 0; m < 3; m++) { cn[m] = std::max(2L, (long)std::ceil(half[m] / h - 1e-9)); n[m] = 2 * cn[m] + 1; }
+    if ((double)n[0] * n[1] * n[2] > 2.5e9) throw std::invalid_argument("GravityTable::build: too many nodes (2.5e9 max)");
+    const size_t NN = (size_t)n[0] * n[1] * n[2];
+#ifdef _OPENMP
+    if (threads > 0) omp_set_num_threads(threads);
+#endif
+    const CollisionMesh& cm = P.collision_mesh();
+    const double rmax = P.rmax();
+    std::vector<double> dat(4 * NN, std::nan(""));
+    bool bad = false;
+    #pragma omp parallel for schedule(dynamic, 256)
+    for (long q = 0; q < (long)NN; q++) {          // the nodes outside the body
+        double p[3] = {((double)(q / ((long)n[1] * n[2])) - cn[0]) * h, ((double)(q / n[2] % n[1]) - cn[1]) * h, ((double)(q % n[2]) - cn[2]) * h};
+        if (norm3(p) <= rmax && cm.inside(p)) continue;
+        double* v = &dat[4 * q];
+        P.field(p, v, v + 1, nullptr);
+        if (!std::isfinite(v[0] + v[1] + v[2] + v[3])) {          // on a mesh edge or vertex: nudge by 1e-9 h
+            p[0] += 1.0e-9 * h; p[1] += 0.7e-9 * h; p[2] += 0.3e-9 * h;
+            P.field(p, v, v + 1, nullptr);
+        }
+        for (int m = 0; m < 4; m++) if (!std::isfinite(v[m])) bad = true;
+    }
+    if (bad) throw std::runtime_error("GravityTable::build: non-finite field at a node (degenerate mesh?)");
+    int ni[3] = {(int)n[0], (int)n[1], (int)n[2]};
+    return GravityTable(ni, h, P.GM(), std::move(dat), mixed, margin);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -589,12 +731,12 @@ void ForceModel::pose(int k, double t, double pos[3], double vel[3], double R[9]
 bool ForceModel::inside(int k, double t, const double r[3], double om) const {
     const HermiteTable* tb = k == 0 ? binA_ : binB_;
     if (!enabled(k) || !body(k) || !tb) return false;
-    if (!C_[k]) return om > 2. * M_PI;
+    if (!mesh_inside(k)) return om > 2. * M_PI;
     double pos[3], R[9];
     tb->eval(t, pos, nullptr, R);
     double d[3] = {r[0]-pos[0], r[1]-pos[1], r[2]-pos[2]}, pb[3];
     matTvec(R, d, pb);
-    return C_[k]->inside(pb);
+    return collision(k)->inside(pb);
 }
 
 double ForceModel::tmin() const {
@@ -610,6 +752,15 @@ double ForceModel::tmax() const {
     if (binB_) t = std::min(t, binB_->t1());
     if (sun_ && (cfg_.sun_tide || cfg_.srp)) t = std::min(t, sun_->t1());
     return t;
+}
+
+// The gravity of body k inside the exterior switch radius: the table where it has a usable cell, else the polyhedron.
+void ForceModel::inner(int k, const double pb[3], double ab[3], double* om) const {
+    if (tables_on_ && T_[k]) {
+        if (T_[k]->field(pb, nullptr, ab)) { cn_[0]++; *om = 0.; return; }
+        cn_[T_[k]->in_box(pb) ? 1 : 2]++;
+    }
+    body(k)->field(pb, nullptr, ab, om);
 }
 
 void ForceModel::accel(double t, const double r[3], double cram, double a[3],
@@ -630,7 +781,7 @@ void ForceModel::accel(double t, const double r[3], double cram, double a[3],
         double rr = ext_[k] ? norm3(pb) : 0.;
         if (ext_[k] && rr >= rout_[k]) { ext_[k]->field(pb, nullptr, ab); om[k] = 0.; }
         else {
-            P->field(pb, nullptr, ab, &om[k]);
+            inner(k, pb, ab, &om[k]);
             if (ext_[k] && rr > rin_[k]) {
                 double x = (rr - rin_[k]) / (rout_[k] - rin_[k]);
                 double w = x * x * x * (x * (6. * x - 15.) + 10.);     // smootherstep: C2 at both ends
@@ -809,7 +960,7 @@ void integrate_one(const ForceModel& fm, double t0, const double* y0, double t1,
             double dmin = 0.5 * (norm3(d0) + norm3(d1) - vmax * std::fabs(hs));
             bool near = dmin <= M->rmax() * 1.01 + 1e-3;
             // inside at the step's end: the gravity's solid angle, or the collision mesh's own test
-            bool ins = fm.has_collision(b) ? near && fm.inside(b, tn, ynew, 0.) : (b == 0 ? omA : omB) > 2.*M_PI;
+            bool ins = fm.mesh_inside(b) ? near && fm.inside(b, tn, ynew, 0.) : (b == 0 ? omA : omB) > 2.*M_PI;
             if (!near && !ins) continue;
             for (int pass = 0; pass < 2 && fate == ALIVE; pass++) {
                 int K = pass == 0 ? std::max(4, (int)std::ceil(std::fabs(hs) / ic.sub_dt)) : 512;

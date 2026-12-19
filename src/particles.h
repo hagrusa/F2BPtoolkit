@@ -12,6 +12,8 @@
 //   HermiteTable      a tabulated trajectory: positions + velocities (cubic Hermite),
 //                     optionally attitudes as quaternions + body angular velocities
 //                     (quaternion cubic Hermite, renormalised).
+//   GravityTable      a polyhedron's potential and gradient tabulated on a dense uniform Cartesian grid
+//                     (body frame) and interpolated (tricubic Hermite; acceleration = its gradient).
 //   ForceModel        polyhedron gravity of the primary and secondary at their
 //                     interpolated poses + solar tide + SRP cannonball with eclipses;
 //                     optionally a separate (finer) CollisionMesh per body for impacts.
@@ -22,6 +24,7 @@
 #include <string>
 #include <cstdint>
 #include <algorithm>
+#include <atomic>
 
 namespace f2bp {
 
@@ -91,6 +94,8 @@ public:
     bool segment_hit(const double p0[3], const double p1[3], double* s, double hit[3]) const { return cm_.segment_hit(p0, p1, s, hit); }
     bool ray_hit(const double p[3], const double d[3], double tmin) const { return cm_.ray_hit(p, d, tmin); }
     const CollisionMesh& collision_mesh() const { return cm_; }
+    const std::vector<double>& vertices() const { return V_; }
+    const std::vector<int>& facets() const { return F_; }
 
     double GM() const { return GM_; }
     double volume() const { return volume_; }
@@ -137,6 +142,47 @@ private:
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
+// A polyhedron's gravity tabulated in its body frame on a dense uniform Cartesian grid, for
+// constant-time evaluation inside the box [-hx, hx] x [-hy, hy] x [-hz, hz] (nodes at integer multiples of
+// h on every axis, one at the origin). Each node holds U and grad U (one polyhedron evaluation); the mixed derivatives
+// d2U/dxdy.., d3U/dxdydz are central differences of the tabulated gradients (no further evaluations).
+// The cell interpolant is the tricubic Hermite polynomial of that data: U is C1, the acceleration (its
+// exact gradient, so conservative) is continuous across cells. With mixed = false they are taken as 0
+// (32 numbers per cell; continuous too, but only first-order accurate: for comparison).
+// Nodes inside the body are not evaluated, and every cell with a node inside (plus `margin` more
+// layers of cells) is unused: queries there are not answered (the force model falls back to the
+// polyhedron). Mixed derivatives next to unused nodes are one-sided differences of the available
+// neighbours (a node without a usable stencil makes its cells unused too).
+class GravityTable {
+public:
+    GravityTable() {}
+    // n[3] (odd) nodes per axis, spacing h, dat: n0 n1 n2 x 4 (U, ax, ay, az; NaN = not tabulated), x slowest.
+    GravityTable(const int n[3], double h, double GM, std::vector<double> dat, bool mixed = true, int margin = 0);
+    // half[3]: the box's half-widths (km) in the body frame, rounded up to whole cells.
+    static GravityTable build(const Polyhedron& P, double h, const double half[3], int threads, bool mixed = true, int margin = 0);
+    bool in_box(const double p[3]) const;
+    // U (may be null) and a at p (body frame, km); false if p is outside the box or in an unused cell.
+    bool field(const double p[3], double* U, double a[3]) const;
+    int n(int m) const { return n_[m]; }
+    double h() const { return h_; }
+    double half(int m) const { return 0.5 * (n_[m] - 1) * h_; }
+    double GM() const { return GM_; }
+    bool mixed() const { return mixed_; }
+    int margin() const { return margin_; }
+    size_t n_tab() const;        // nodes evaluated (outside the body)
+    size_t n_valid() const;      // nodes whose cells are usable
+    size_t nodes() const { return (size_t)n_[0] * n_[1] * n_[2]; }
+    size_t bytes() const { return d_.size() * sizeof(double); }
+    std::vector<double> data4() const;       // the n0 n1 n2 x 4 node data
+private:
+    int n_[3] = {0, 0, 0};
+    double h_ = 0., GM_ = 0.;
+    bool mixed_ = true;
+    int margin_ = 0;
+    std::vector<double> d_;                  // nodes x 8: U ax ay az fxy fxz fyz fxyz
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
 class HermiteTable {
 public:
     HermiteTable() {}
@@ -175,7 +221,7 @@ public:
     ForceModel(const Polyhedron* A, const Polyhedron* B,
                const HermiteTable* binA, const HermiteTable* binB,
                const HermiteTable* sun, ForceConfig cfg)
-        : A_(A), B_(B), binA_(binA), binB_(binB), sun_(sun), cfg_(cfg) {}
+        : A_(A), B_(B), binA_(binA), binB_(binB), sun_(sun), cfg_(cfg) { reset_counts(); }
     // Acceleration of a particle at (t, r) with C_r A/m = cram (m^2/kg).  Also returns the
     // solid angle sums inside A and B (to flag a point inside a body) and the shadow flag.
     void accel(double t, const double r[3], double cram, double a[3],
@@ -185,6 +231,16 @@ public:
     // always the polyhedron's, so a particle may be inside one mesh and outside the other.
     void set_collision(int k, const CollisionMesh* m) { C_[k] = m; }
     bool has_collision(int k) const { return C_[k] != nullptr; }
+    // Body k's gravity from a GravityTable wherever the point is in a usable cell of its box, else what it
+    // is without (the exact polyhedron, or the exterior expansion). There is then no solid-angle sum, so
+    // the inside test is the collision mesh's (the polyhedron's own facets unless set_collision).
+    void set_table(int k, const GravityTable* t) { T_[k] = t; }
+    void use_tables(bool on) { tables_on_ = on; }
+    // gravity evaluations of the bodies with a table: answered by it, fallen back inside the box (unused
+    // cells next to the surface), fallen back outside the box
+    void counts(long c[3]) const { c[0] = cn_[0]; c[1] = cn_[1]; c[2] = cn_[2]; }
+    void reset_counts() { cn_[0] = cn_[1] = cn_[2] = 0; }      // false: the exact polyhedron (for checking)
+    bool mesh_inside(int k) const { return C_[k] != nullptr || (tables_on_ && T_[k] != nullptr); }
     const CollisionMesh* collision(int k) const { return C_[k] ? C_[k] : (body(k) ? &body(k)->collision_mesh() : nullptr); }
     // Is the inertial point r inside body k at t (its collision mesh; om = the gravity
     // polyhedron's solid-angle sum there, used when no separate collision mesh is set)?
@@ -209,6 +265,10 @@ private:
     ForceConfig cfg_;
     const CollisionMesh* C_[2] = {nullptr, nullptr};
     const SphHarm* ext_[2] = {nullptr, nullptr};
+    const GravityTable* T_[2] = {nullptr, nullptr};
+    bool tables_on_ = true;
+    mutable std::atomic<long> cn_[3];
+    void inner(int k, const double pb[3], double ab[3], double* om) const;
     double rin_[2] = {0., 0.}, rout_[2] = {0., 0.};
 };
 
