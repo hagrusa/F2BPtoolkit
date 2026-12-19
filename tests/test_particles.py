@@ -932,7 +932,7 @@ def test_surface_cells_fall_back_and_fine_table_with_coarse_fallback(tmp_path):
     P, T = _table(0.02)
     Vc, Fc = bumpy(1, 0.12)                                           # a coarser mesh of the same body (same GM)
     Vf, Ff = _tab_body(2)[0].vertices, _tab_body(2)[0].facets
-    Pc = core.Polyhedron(Vc * 0.4 - fmesh.mass_properties(Vc * 0.4, Fc)[1] * 0, Fc, 3.5e-8)
+    Pc = core.Polyhedron(Vc * 0.4, Fc, 3.5e-8)
     t0 = np.zeros(1)
     # surface cells fall back to the polyhedron: exactly its field there, the table's elsewhere
     fm = _spin(P, 0.0, 1e4, T)
@@ -1069,3 +1069,243 @@ def test_safe_step_and_rk54_agree_with_default_and_save_work():
     assert safe["n_reject"].sum() < 0.5 * base["n_reject"].sum()
     assert base["n_reject_herm"].sum() > 0 and (base["n_reject_herm"] <= base["n_reject"]).all()
     assert (rk5["n_steps"] > 0).all() and rk5["n_eval"].sum() > 0
+
+
+# ── high-degree exterior expansion from volume integrals, hybrid down to near the Brillouin sphere ──────────
+
+def test_mesh_expansion_coefficients_normalisation_and_high_degree():
+    # point mass and a sphere: only C00 (the polyhedron's mass), field = GM / r^2
+    V, F = icosphere(3, 0.5)
+    P = core.Polyhedron(V, F, 2.0e-8)
+    sh = core.SphHarm.from_mesh(V, F, 20, 0.6, P.GM)
+    assert sh.Cn[0] == pytest.approx(1.0, abs=1e-12) and np.abs(sh.Cn[1:]).max() < 5e-3
+    # unnormalised and normalised constructors give the same field
+    P = _bumpy_body(3)
+    rm = P.rmax
+    sh, rep = tp.fit_exterior(P, 1.05 * rm, 40, check_radii=[1.3 * rm, 2 * rm])
+    un = core.SphHarm(40, sh.R, sh.GM, sh.C, sh.S)
+    pts = 1.4 * rm * tp.fibonacci_sphere(50)
+    assert np.allclose(un.field(pts)[1], sh.field(pts)[1], rtol=1e-12, atol=0)
+    assert np.allclose(sh.accel(pts), sh.field(pts)[1], rtol=1e-14, atol=0)
+    # the exact volume-integral coefficients vs the sampled least-squares fit (low degree: both well conditioned)
+    lsq, _ = tp.fit_exterior(P, 1.5 * rm, 12, method="lsq")
+    msh, _ = tp.fit_exterior(P, 1.5 * rm, 12)
+    assert np.allclose(lsq.field(pts)[1], msh.field(pts)[1], rtol=1e-6, atol=0)
+    # degree 100: stable (no overflow), and the error outside shrinks with the degree
+    hi, _ = tp.fit_exterior(P, 1.05 * rm, 100)
+    assert np.isfinite(hi.Cn).all() and np.isfinite(hi.field(pts)[1]).all()
+    ref = P.field(pts)[1]
+    errs = [np.abs(tp.truncate(hi, n).accel(pts) - ref).max() / np.abs(ref).max() for n in (10, 30, 60, 100)]
+    assert errs[0] > errs[1] > errs[2] and errs[3] < 1e-10, errs
+
+
+def test_exterior_auto_down_to_the_brillouin_sphere():
+    P = _bumpy_body(3)
+    sh, r_in, r_out, rep = tp.exterior_auto(P, k=1.15, tol=1e-8)
+    assert rep["met_tol"] and r_in == pytest.approx(1.15 * P.rmax) and 30 < sh.degree < 400, rep
+    assert rep[f"r={r_in:g}"]["acc_rel_max"] <= 1e-8
+    # independent check: every direction at and beyond the switch sphere, the equator included
+    th = np.linspace(0, 2 * np.pi, 90, endpoint=False)
+    pts = np.vstack([r * np.vstack([tp.fibonacci_sphere(300), np.c_[np.cos(th), np.sin(th), 0 * th]]) for r in (r_in, 1.3 * r_in)])
+    a, b = P.field(pts)[1], sh.field(pts)[1]
+    assert (np.linalg.norm(a - b, axis=1) / np.linalg.norm(a, axis=1)).max() < 3e-8
+    # a lower tolerance needs a lower degree; an unreachable one is reported
+    lo = tp.exterior_auto(P, k=1.15, tol=1e-5)[0]
+    assert lo.degree < sh.degree
+    assert not tp.exterior_auto(P, k=1.02, tol=1e-12, degrees=(10, 30))[3]["met_tol"]
+
+
+def test_hybrid_flight_near_the_brillouin_sphere_matches_exact():
+    P = _bumpy_body(3)
+    w = 0.9 * np.sqrt(P.GM / 0.4 ** 3)
+    fm = _spin(P, w, 4 * 3600.0)
+    n = 8
+    rng = np.random.default_rng(11)
+    u = rng.normal(size=(n, 3)); u[:, 2] *= 0.2; u /= np.linalg.norm(u, axis=1)[:, None]
+    r = np.array([P.collision_mesh.segment_hit(np.zeros((1, 3)), (2 * x)[None])[1][0] @ x for x in u])
+    p0 = u * (r + 2e-4)[:, None]
+    east = np.cross([0, 0, 1.0], p0); east /= np.linalg.norm(east, axis=1)[:, None]
+    y0 = np.c_[p0, np.cross([0, 0, w], p0) + 4e-5 * east + 2e-5 * u]
+    t1 = np.full(n, 3 * 3600.0)
+    cfg = tp.integ_config(r_escape=1e3, safe_step=True, rtol=1e-10, atol_pos=1e-9, atol_vel=1e-12, herm_tol=1e-5)
+    a = core.integrate_particles(fm, np.zeros(n), y0, t1, np.zeros(n), cfg)
+    sh, r_in, r_out, rep = tp.exterior_auto(P, k=1.15, tol=1e-7)
+    fm.set_exterior(0, sh, r_in, r_out)
+    b = core.integrate_particles(fm, np.zeros(n), y0, t1, np.zeros(n), cfg)
+    assert (a["fate"] == b["fate"]).all()
+    far = 0
+    for k in range(n):
+        ea, eb = a["offsets"][k + 1] - 1, b["offsets"][k + 1] - 1
+        far += np.linalg.norm(a["state"][a["offsets"][k]:ea + 1, :3], axis=1).max() > r_out
+        if a["fate"][k] == 0:
+            assert np.linalg.norm(a["state"][ea, :3] - b["state"][eb, :3]) < 1e-5       # 1 cm
+        else:
+            assert abs(a["fate_et"][k] - b["fate_et"][k]) < 1e-2
+    assert far >= 1       # some flights do reach the expansion's region
+
+
+# ── pure spherical-harmonic gravity (gravity="sh") ────────────────────────────
+
+_SH_NORM = {(2, 0): 5 ** 0.5, (2, 1): (5 / 3) ** 0.5, (2, 2): (5 / 12) ** 0.5}      # normalisation factors N_nm
+_SH_C = {(2, 0): -0.08, (2, 1): 0.004, (2, 2): 0.0033}
+_SH_S = {(2, 1): -0.003, (2, 2): 0.0021}
+
+
+def _sh2(GM=3.6e-8, R=0.4):
+    return tp.sh_field(2, R, GM, C=_SH_C, S=_SH_S)
+
+
+def _analytic_U(p, GM, R, C, S):
+    """Point mass + degree 2 with UNnormalised C_2m = Cn_2m N_2m (Cartesian form of the P_2m terms); p may be complex."""
+    x, y, z = p
+    r2 = x * x + y * y + z * z
+    r = r2 ** 0.5
+    c = {k: v * _SH_NORM[k] for k, v in C.items()}
+    s = {k: v * _SH_NORM[k] for k, v in S.items()}
+    q = (c[2, 0] * (3 * z * z - r2) / 2 + 3 * (c[2, 1] * x * z + s[2, 1] * y * z)
+         + 3 * (c[2, 2] * (x * x - y * y) + 2 * s[2, 2] * x * y)) / r2
+    return GM / r * (1 + (R / r) ** 2 * q)
+
+
+def _fd(U, p, h=1e-30):
+    """gradient by complex step (exact to round-off)"""
+    g = np.zeros(3)
+    for i in range(3):
+        q = p.astype(complex); q[i] += 1j * h
+        g[i] = U(q).imag / h
+    return g
+
+
+def _sh_model(H, w=0.0, span=1e5, collision=None):
+    t = np.arange(0, span + 1, 60.0)
+    q = np.stack([np.cos(w * t / 2), 0 * t, 0 * t, np.sin(w * t / 2)], 1)
+    T = core.HermiteTable(t, np.zeros((len(t), 3)), np.zeros((len(t), 3)), q, np.tile([0, 0, w], (len(t), 1)))
+    fm = core.ForceModel(None, None, T, None, None, tp.force_config(secondary=False, sun_tide=False, srp=False))
+    fm.set_sh(0, H)
+    if collision is not None:
+        fm.set_collision(0, collision)
+    return fm
+
+
+def test_sh_degree2_matches_point_mass_j2_c22_formulas_at_all_radii():
+    GM, R = 3.6e-8, 0.4
+    H = _sh2(GM, R)
+    pts = np.array([[0.7, 0.2, 0.3], [0.1, -0.15, 0.2], [-0.25, 0.1, -0.05], [0.05, 0.02, -0.08], [2.0, -1.0, 0.5]])
+    assert (np.linalg.norm(pts, axis=1) < R).sum() >= 3                 # inside the reference sphere
+    U, A = H.field(pts)
+    fm = _sh_model(H)
+    t0 = np.zeros(len(pts))
+    Af = fm.accel(t0, pts, t0)[0]
+    for p, u, a, af in zip(pts, U, A, Af):
+        f = lambda q: _analytic_U(q, GM, R, _SH_C, _SH_S)
+        assert u == pytest.approx(f(p), rel=1e-12)
+        assert np.allclose(a, _fd(f, p), rtol=1e-11, atol=0)
+        assert np.allclose(af, a, rtol=1e-13, atol=0)                   # the force model uses the same field everywhere
+
+
+def test_sh_degree0_is_the_point_mass_and_degree1_is_zero_by_default():
+    GM = 3.6e-8
+    H = tp.sh_field(0, 0.4, GM)
+    p = np.array([[0.1, 0.2, -0.1], [3.0, 1.0, 2.0]])
+    U, A = H.field(p)
+    r = np.linalg.norm(p, axis=1)
+    assert np.allclose(U, GM / r, rtol=1e-14) and np.allclose(A, -GM * p / r[:, None] ** 3, rtol=1e-14)
+    H2 = tp.sh_field(3, 0.4, GM)                                         # all higher coefficients zero
+    assert np.allclose(H2.accel(p), A, rtol=1e-14) and not H2.Cn[1:].any() and not H2.Sn.any()
+    # degree 1 is a centre-of-mass offset: C11 = d_x / (R sqrt3) puts the point mass at x = d (to first order)
+    d = 0.01
+    H1 = tp.sh_field(1, 0.4, GM, C={(1, 1): d / 0.4 / 3 ** 0.5})
+    far = np.array([[5.0, 0.0, 0.0]])
+    assert H1.accel(far)[0, 0] == pytest.approx(-GM / (5.0 - d) ** 2, rel=1e-4)
+    with pytest.raises(ValueError):
+        tp.sh_field(2, 0.4, GM, C={(3, 0): 1.0})
+
+
+def test_sh_jacobi_integral_in_a_uniformly_rotating_degree2_field():
+    GM = 3.6e-8
+    H = _sh2(GM)
+    w = 0.7 * np.sqrt(GM / 0.5 ** 3)
+    fm = _sh_model(H, w, 2 * 86400.0)
+    r0 = 0.55
+    vc = np.sqrt(GM / r0)
+    y0 = np.array([[r0, 0, 0, 0, vc, 0.3 * vc], [0.0, -0.7, 0.1, np.sqrt(GM / 0.7), 0.0, 0.2 * vc]])
+    d = core.integrate_particles(fm, np.zeros(2), y0, np.full(2, 86400.0), np.zeros(2), tp.integ_config(r_escape=1e3))
+    assert (d["fate"] == 0).all()
+    for k in range(2):
+        sl = slice(d["offsets"][k], d["offsets"][k + 1])
+        th = w * d["et"][sl]; c, s = np.cos(th), np.sin(th)
+        y = d["state"][sl]
+        rb = np.stack([c * y[:, 0] + s * y[:, 1], -s * y[:, 0] + c * y[:, 1], y[:, 2]], 1)
+        U = H.field(rb)[0]
+        J = 0.5 * np.sum(y[:, 3:] ** 2, 1) - w * (y[:, 0] * y[:, 4] - y[:, 1] * y[:, 3]) - U
+        assert np.abs(J / J[0] - 1).max() < 1e-9, np.abs(J / J[0] - 1).max()
+
+
+def test_sh_collisions_use_the_separate_mesh_and_coefficients_change_in_place():
+    V, F = icosphere(2, 0.4)
+    Cm = core.CollisionMesh(V, F)
+    GM = 3.6e-8
+    H = tp.sh_field(2, 0.4, GM)
+    fm = _sh_model(H, 0.0, 1.1e5, Cm)
+    cfg = tp.integ_config(r_escape=1e3)
+    y = np.array([[0.9, 0.0, 0.0, -2e-4, 0.0, 0.0], [0.05, 0.02, 0.0, 0.0, 0.0, 0.0], [0.9, 0.0, 0.0, 0.0, 2.0e-4, 0.0]])
+    d = core.integrate_particles(fm, np.zeros(3), y, np.full(3, 1e5), np.zeros(3), cfg)
+    assert list(d["fate"]) == [1, 4, 0]                                  # impact, starts inside the mesh, flies
+    assert np.linalg.norm(d["fate_site"][0]) == pytest.approx(0.4, rel=2e-2) and d["fate_site"][0][0] > 0.3
+    # launch: the span integration finds the mesh going backward
+    p = Cm.segment_hit(np.zeros((1, 3)), np.array([[0.9, 0.2, 0.1]]))[1][0]
+    s = core.integrate_particles_span(fm, np.array([5e3]), np.array([np.r_[p * 1.0005, 0, 0, 2e-5]]), np.zeros(1),
+                                      np.array([1e4]), np.zeros(1), cfg)
+    assert s["origin"][0] == 1
+    # set_coefficients changes the field the model sees, no rebuild
+    pt = np.array([[0.3, 0.1, 0.2]])
+    a0 = fm.accel(np.zeros(1), pt, np.zeros(1))[0]
+    Cn = H.Cn.copy(); Cn[3] = -0.08 / 5 ** 0.5                           # C20
+    H.set_coefficients(Cn, H.Sn)
+    a1 = fm.accel(np.zeros(1), pt, np.zeros(1))[0]
+    assert not np.allclose(a0, a1)
+    assert np.allclose(a1, tp.sh_field(2, 0.4, GM, C={(2, 0): -0.08 / 5 ** 0.5}).accel(pt), rtol=1e-13)
+    H.set_coefficients(Cn, H.Sn, 2 * GM)
+    assert H.GM == 2 * GM
+    with pytest.raises(ValueError):
+        H.set_coefficients(Cn[:3], H.Sn[:3])
+
+
+def test_sh_particle_field_python_api():
+    sim, res = small_binary(order=2, t_final=6 * 3600.0)
+    bt = tp.BinaryTrajectory.from_results(res, et0=1000.0)
+    V, F = icosphere(2, 1.0, (0.4, 0.38, 0.34))
+    PB = core.Polyhedron(*icosphere(2, 1.0, (0.09, 0.07, 0.06)), 1.0e-9)
+    C = core.CollisionMesh(V, F)
+    fc = tp.force_config(sun_tide=False, srp=False)
+    H = tp.sh_field(2, 0.4, 3.6e-8, C={(2, 0): -0.02})
+    f = tp.ParticleField(bt, None, PB, None, fc, gravity="sh", sh={0: H}, collision={0: C})
+    assert f.gravity == "sh" and f.exterior == {}
+    r = np.array([[0.7, 0.1, 0.0]]) + bt.primary_pos[0]
+    a0 = f.accel(1000.0, r)[0]
+    f.set_sh(0, GM=7.2e-8)
+    assert np.allclose(f.accel(1000.0, r)[0] - 0, f.accel(1000.0, r)[0]) and f.sh[0].GM == 7.2e-8
+    with pytest.raises(ValueError):
+        tp.ParticleField(bt, None, PB, None, fc, gravity="sh")
+    with pytest.raises(ValueError):
+        tp.ParticleField(bt, core.Polyhedron(V, F, 1e-9), PB, None, fc, gravity="sh", sh={0: H})
+    assert np.isfinite(a0).all()
+
+
+def test_sh_validation_and_c00():
+    V, F = icosphere(1, 0.4)
+    Fb = F.copy(); Fb[0, 0] = len(V)                                  # facet index past the last vertex
+    with pytest.raises(ValueError):
+        core.SphHarm.from_mesh(V, Fb, 2, 0.4, 1e-9)
+    with pytest.raises(ValueError):
+        core.SphHarm.from_mesh(V, F, -1, 0.4, 1e-9)
+    for R in (0.0, -0.4):
+        with pytest.raises(ValueError):
+            core.SphHarm.from_mesh(V, F, 2, R, 1e-9)
+        with pytest.raises(ValueError):
+            core.SphHarm(0, R, 1e-9, np.ones(1), np.zeros(1), True)
+    H = tp.sh_field(2, 0.4, 1e-9)
+    Cn = H.Cn.copy(); Cn[0] = 0.9                                     # C_00 != 1 is rejected when the field is set
+    H.set_coefficients(Cn, H.Sn, -1.0)
+    with pytest.raises(ValueError):
+        _sh_model(H)

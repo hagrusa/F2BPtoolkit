@@ -29,7 +29,6 @@
 namespace f2bp {
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ─────────────────────────────────────────────────────────────────────────────
 // A closed, outward-oriented triangle mesh (body frame, km) for intersection queries only.
 // The facets are binned in a uniform 3-D grid over the bounding box (CSR cell lists, ~4 cells
 // per facet); segments and rays walk the cells they cross (Amanatides-Woo) and test only those
@@ -127,28 +126,43 @@ private:
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Exterior spherical-harmonic gravity (unnormalised coefficients, Montenbruck & Gill
-// 2000, sec. 3.2): U = GM/R sum_{n<=N, m<=n} (C_nm V_nm + S_nm W_nm), valid outside the
-// sphere enclosing the body.  Used to replace a polyhedron's exact field far from it
-// (the coefficients are fitted to that polyhedron, see particles.fit_exterior).
+// Exterior spherical-harmonic gravity: U = GM/R sum_{n<=N, m<=n} (R/r)^(n+1) P_nm(sin lat) (C_nm cos m lon + S_nm sin m lon)
+// outside the sphere enclosing the body; used to replace a polyhedron's exact field far from it.
+// Coefficients are given fully normalised (4 pi geodesy convention, the default for the factories) or unnormalised
+// (Montenbruck & Gill 2000 sec. 3.2; they overflow beyond degree ~100). The evaluation always runs on the
+// normalised, scaled recursion (no overflow to degree several hundred) with the gradient folded into precomputed
+// coefficients: per evaluation two recursions and eight dot products, ~N^2/2 terms each. The field is singular at r = 0.
 class SphHarm {
 public:
     SphHarm() {}
     // C, S: (N+1)(N+2)/2 each, index n(n+1)/2 + m.
-    SphHarm(int N, double R, double GM, const std::vector<double>& C, const std::vector<double>& S);
+    SphHarm(int N, double R, double GM, const std::vector<double>& C, const std::vector<double>& S, bool normalized = false);
+    // Normalised coefficients of the uniform-density polyhedron (V nv*3, F nf*3, outward ccw) about the origin, from its volume
+    // integrals (divergence theorem + Gauss quadrature on every facet; exact to the quadrature order). order <= 0: chosen
+    // per facet from its size (see the .cpp); order > 0: that many Gauss points per direction on every facet.
+    static SphHarm from_mesh(const double* V, const int* F, size_t nf, int N, double R, double GM, int order = 0, int threads = 0);
     void field(const double p[3], double* U, double a[3]) const;
-    // the basis V_nm, W_nm (n <= N) at p, for fitting: out[k], out[ncoef + k]
+    // the normalised, scaled basis V_nm, W_nm (n <= N) at p: out[k], out[ncoef + k]
     static void basis(int N, double R, const double p[3], double* out);
     static int ncoef(int N) { return (N + 1) * (N + 2) / 2; }
+    static double norm(int n, int m);                 // the normalisation factor of P_nm
     int degree() const { return N_; }
     double R() const { return R_; }
     double GM() const { return GM_; }
-    const std::vector<double>& C() const { return C_; }
-    const std::vector<double>& S() const { return S_; }
+    const std::vector<double>& Cn() const { return Cn_; }      // normalised
+    const std::vector<double>& Sn() const { return Sn_; }
+    std::vector<double> C() const;                             // unnormalised (may overflow at high degree)
+    std::vector<double> S() const;
+    // Replace the normalised coefficients (same degree and reference radius) and, if GM >= 0, the GM, in place: re-folds the
+    // acceleration coefficients (O(N^2), no allocation of the evaluator's state). Not thread-safe against a running flight.
+    void set_coefficients(const std::vector<double>& Cn, const std::vector<double>& Sn, double GM = -1.);
 private:
+    void prepare();
     int N_ = 0;
     double R_ = 1., GM_ = 0.;
-    std::vector<double> C_, S_;
+    std::vector<double> Cn_, Sn_;
+    std::vector<double> a_, b_;                                    // recursion coefficients, n <= N+1
+    std::vector<double> ax_, bx_, ay_, by_, az_, bz_;              // acceleration = GM/R^2 sum (ax V + bx W), V, W normalised
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -238,7 +252,7 @@ public:
                double* omegaA, double* omegaB, int* shadow) const;
     // Impacts, launches, the starts-inside check and eclipses use body k's collision mesh: the
     // one set here, else the gravity polyhedron's own facets (nullptr resets). Gravity is
-    // always the polyhedron's, so a particle may be inside one mesh and outside the other.
+    // the polyhedron's (or a table's, or with set_sh a pure SH field), so a particle may be inside one mesh and outside the other.
     void set_collision(int k, const CollisionMesh* m) { C_[k] = m; }
     bool has_collision(int k) const { return C_[k] != nullptr; }
     // Body k's gravity from a GravityTable wherever the point is in a usable cell of its box, else what it
@@ -249,9 +263,11 @@ public:
     // gravity evaluations of the bodies with a table: answered by it, fallen back inside the box (unused
     // cells next to the surface), fallen back outside the box
     void counts(long c[3]) const { c[0] = cn_[0]; c[1] = cn_[1]; c[2] = cn_[2]; }
-    void reset_counts() { cn_[0] = cn_[1] = cn_[2] = 0; }      // false: the exact polyhedron (for checking)
-    bool mesh_inside(int k) const { return C_[k] != nullptr || (tables_on_ && T_[k] != nullptr); }
-    const CollisionMesh* collision(int k) const { return C_[k] ? C_[k] : (body(k) ? &body(k)->collision_mesh() : nullptr); }
+    // evaluations of the exterior switch (both bodies): [0] polyhedron only, [1] expansion only, [2] blend (both)
+    void ext_counts(long c[3]) const { c[0] = ec_[0]; c[1] = ec_[1]; c[2] = ec_[2]; }
+    void reset_counts() { cn_[0] = cn_[1] = cn_[2] = 0; ec_[0] = ec_[1] = ec_[2] = 0; }      // false: the exact polyhedron (for checking)
+    bool mesh_inside(int k) const { return C_[k] != nullptr || sh_[k] != nullptr || (tables_on_ && T_[k] != nullptr); }
+    const CollisionMesh* collision(int k) const { return C_[k] ? C_[k] : (body(k) ? &body(k)->collision_mesh() : nullptr); }   // may be null (SH body without a mesh)
     // Is the inertial point r inside body k at t (its collision mesh; om = the gravity
     // polyhedron's solid-angle sum there, used when no separate collision mesh is set)?
     bool inside(int k, double t, const double r[3], double om) const;
@@ -265,6 +281,14 @@ public:
     void set_exterior(int k, const SphHarm* sh, double r_in, double r_out) {
         ext_[k] = sh; rin_[k] = r_in; rout_[k] = std::max(r_out, r_in);
     }
+    // Body k's gravity is this spherical-harmonic field at ALL radii (no polyhedron, no Brillouin switch); the body then
+    // needs no gravity polyhedron (pass nullptr to the constructor) and impacts / launches use its collision mesh
+    // (set_collision), or none if it has none (a point mass that cannot be hit). nullptr: back to the polyhedron.
+    // The SphHarm is held by pointer: SphHarm::set_coefficients changes the field between flights.
+    // The field is singular at the body's centre (NaN at the origin); a particle reaching it ends FAILED.
+    void set_sh(int k, const SphHarm* sh) { sh_[k] = sh; }
+    bool has_sh(int k) const { return sh_[k] != nullptr; }
+    bool has(int k) const { return sh_[k] != nullptr || body(k) != nullptr; }
     bool enabled(int k) const { return k == 0 ? cfg_.primary : cfg_.secondary; }
     const ForceConfig& cfg() const { return cfg_; }
     double tmin() const;
@@ -275,9 +299,11 @@ private:
     ForceConfig cfg_;
     const CollisionMesh* C_[2] = {nullptr, nullptr};
     const SphHarm* ext_[2] = {nullptr, nullptr};
+    const SphHarm* sh_[2] = {nullptr, nullptr};
     const GravityTable* T_[2] = {nullptr, nullptr};
     bool tables_on_ = true;
     mutable std::atomic<long> cn_[3];
+    mutable std::atomic<long> ec_[3];
     void inner(int k, const double pb[3], double ab[3], double* om) const;
     double rin_[2] = {0., 0.}, rout_[2] = {0., 0.};
 };

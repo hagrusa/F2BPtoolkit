@@ -731,65 +731,213 @@ GravityTable GravityTable::build(const Polyhedron& P, double h, const double hal
 // SphHarm
 // ─────────────────────────────────────────────────────────────────────────────
 
-SphHarm::SphHarm(int N, double R, double GM, const std::vector<double>& C, const std::vector<double>& S)
-    : N_(N), R_(R), GM_(GM), C_(C), S_(S) {
-    if (N < 0 || (int)C.size() != ncoef(N) || (int)S.size() != ncoef(N))
-        throw std::invalid_argument("SphHarm: C and S must have (N+1)(N+2)/2 entries");
+double SphHarm::norm(int n, int m) {
+    return std::exp(0.5 * (std::log((m == 0 ? 1.0 : 2.0) * (2.0 * n + 1.0)) + std::lgamma(n - m + 1.0) - std::lgamma(n + m + 1.0)));
 }
 
-// V, W up to degree M (index n(n+1)/2 + m), Montenbruck & Gill eq. 3.29-3.31
-static void vw(int M, double R, const double* p, double* V, double* W) {
-    double r2 = p[0]*p[0] + p[1]*p[1] + p[2]*p[2];
-    double x0 = R * p[0] / r2, y0 = R * p[1] / r2, z0 = R * p[2] / r2, rho = R * R / r2;
-    auto I = [](int n, int m) { return n * (n + 1) / 2 + m; };
-    V[0] = R / std::sqrt(r2); W[0] = 0.;
+static inline int shI(int n, int m) { return n * (n + 1) / 2 + m; }
+
+// recursion coefficients for the normalised harmonics, n <= M: H_nm = a z0 H_{n-1,m} - b rho H_{n-2,m}
+static void sh_ab(int M, std::vector<double>& a, std::vector<double>& b) {
+    int nc = SphHarm::ncoef(M);
+    a.assign(nc, 0.); b.assign(nc, 0.);
+    for (int n = 2; n <= M; n++)
+        for (int m = 0; m <= n - 1; m++) {
+            a[shI(n, m)] = std::sqrt((2. * n + 1.) * (2. * n - 1.) / ((double)(n - m) * (n + m)));
+            if (n - m >= 2)
+                b[shI(n, m)] = std::sqrt((2. * n + 1.) * (n + m - 1.) * (n - m - 1.) / ((2. * n - 3.) * (n + m) * (double)(n - m)));
+        }
+}
+
+// Normalised, scaled harmonics to degree M (index n(n+1)/2 + m):
+//   V_nm = v00 * Pbar_nm(z/r) cos(m lon) * s^n,  W_nm = ... sin(m lon),   with (x0, y0, z0, rho) = (x, y, z, r^2) * s^... :
+// callers pass x0, y0, z0 and rho = x0^2 + y0^2 + z0^2 (exterior: R x / r^2 ..., rho = R^2/r^2; regular: x/R ..., rho = r^2/R^2).
+static void sh_recur(int M, const double* a, const double* b, double x0, double y0, double z0, double rho, double v00,
+                     double* V, double* W) {
+    V[0] = v00; W[0] = 0.;
     for (int m = 0; m <= M; m++) {
         if (m > 0) {
-            double v = V[I(m-1, m-1)], w = W[I(m-1, m-1)];
-            V[I(m, m)] = (2*m - 1) * (x0 * v - y0 * w);
-            W[I(m, m)] = (2*m - 1) * (x0 * w + y0 * v);
+            double f = m == 1 ? 1.7320508075688772 : std::sqrt((2. * m + 1.) / (2. * m));
+            double v = V[shI(m-1, m-1)], w = W[shI(m-1, m-1)];
+            V[shI(m, m)] = f * (x0 * v - y0 * w);
+            W[shI(m, m)] = f * (x0 * w + y0 * v);
         }
         if (m + 1 <= M) {
-            V[I(m+1, m)] = (2*m + 1) * z0 * V[I(m, m)];
-            W[I(m+1, m)] = (2*m + 1) * z0 * W[I(m, m)];
+            double f = std::sqrt(2. * m + 3.) * z0;
+            V[shI(m+1, m)] = f * V[shI(m, m)];
+            W[shI(m+1, m)] = f * W[shI(m, m)];
         }
         for (int n = m + 2; n <= M; n++) {
-            V[I(n, m)] = ((2*n - 1) * z0 * V[I(n-1, m)] - (n + m - 1) * rho * V[I(n-2, m)]) / (n - m);
-            W[I(n, m)] = ((2*n - 1) * z0 * W[I(n-1, m)] - (n + m - 1) * rho * W[I(n-2, m)]) / (n - m);
+            int k = shI(n, m);
+            double az = a[k] * z0, br = b[k] * rho;
+            V[k] = az * V[shI(n-1, m)] - br * V[shI(n-2, m)];
+            W[k] = az * W[shI(n-1, m)] - br * W[shI(n-2, m)];
         }
     }
+}
+
+SphHarm::SphHarm(int N, double R, double GM, const std::vector<double>& C, const std::vector<double>& S, bool normalized)
+    : N_(N), R_(R), GM_(GM), Cn_(C), Sn_(S) {
+    if (!(R > 0.)) throw std::invalid_argument("SphHarm: R must be > 0");
+    if (N < 0 || (int)C.size() != ncoef(N) || (int)S.size() != ncoef(N))
+        throw std::invalid_argument("SphHarm: C and S must have (N+1)(N+2)/2 entries");
+    if (!normalized)
+        for (int n = 0; n <= N; n++) for (int m = 0; m <= n; m++) { double f = norm(n, m); Cn_[shI(n, m)] /= f; Sn_[shI(n, m)] /= f; }
+    prepare();
+}
+
+std::vector<double> SphHarm::C() const {
+    std::vector<double> c = Cn_;
+    for (int n = 0; n <= N_; n++) for (int m = 0; m <= n; m++) c[shI(n, m)] *= norm(n, m);
+    return c;
+}
+std::vector<double> SphHarm::S() const {
+    std::vector<double> c = Sn_;
+    for (int n = 0; n <= N_; n++) for (int m = 0; m <= n; m++) c[shI(n, m)] *= norm(n, m);
+    return c;
+}
+
+// The gradient of sum_nm (C V_nm + S W_nm) (unnormalised, Montenbruck & Gill eq. 3.33) is a combination of V, W of degree
+// n+1; with C = Cn N_nm and V = Vn / N_nm it is a fixed linear form of the normalised Vn, Wn: fold it into coefficients once.
+void SphHarm::prepare() {
+    sh_ab(N_ + 1, a_, b_);
+    int nc = ncoef(N_ + 1);
+    ax_.assign(nc, 0.); bx_ = ay_ = by_ = az_ = bz_ = ax_;
+    auto ln = [](int n, int m) { return 0.5 * (std::log((m == 0 ? 1.0 : 2.0) * (2.0 * n + 1.0)) + std::lgamma(n - m + 1.0) - std::lgamma(n + m + 1.0)); };
+    for (int n = 0; n <= N_; n++)
+        for (int m = 0; m <= n; m++) {
+            double C = Cn_[shI(n, m)], S = Sn_[shI(n, m)];
+            double f = (double)(n - m + 2) * (n - m + 1);
+            double l0 = ln(n, m);
+            auto q = [&](int mm) { return std::exp(l0 - ln(n + 1, mm)); };     // N_nm / N_{n+1,mm}: V_{n+1,mm} = Vn / N
+            auto at = [&](int mm) { return shI(n + 1, mm); };
+            if (m == 0) {
+                double c = C * q(1);
+                ax_[at(1)] += -c; by_[at(1)] += -c;
+            } else {
+                double qp = q(m + 1), qm = q(m - 1);
+                ax_[at(m+1)] += -0.5 * C * qp;      bx_[at(m+1)] += -0.5 * S * qp;
+                ax_[at(m-1)] += 0.5 * f * C * qm;   bx_[at(m-1)] += 0.5 * f * S * qm;
+                by_[at(m+1)] += -0.5 * C * qp;      ay_[at(m+1)] += 0.5 * S * qp;
+                by_[at(m-1)] += -0.5 * f * C * qm;  ay_[at(m-1)] += 0.5 * f * S * qm;
+            }
+            double q0 = q(m);
+            az_[at(m)] += -(double)(n - m + 1) * C * q0;  bz_[at(m)] += -(double)(n - m + 1) * S * q0;
+        }
 }
 
 void SphHarm::basis(int N, double R, const double p[3], double* out) {
-    int nc = ncoef(N);
-    vw(N, R, p, out, out + nc);
+    std::vector<double> a, b;
+    sh_ab(N, a, b);
+    double r2 = p[0]*p[0] + p[1]*p[1] + p[2]*p[2];
+    sh_recur(N, a.data(), b.data(), R * p[0] / r2, R * p[1] / r2, R * p[2] / r2, R * R / r2, R / std::sqrt(r2), out, out + ncoef(N));
 }
 
-void SphHarm::field(const double p[3], double* U, double a[3]) const {
-    static thread_local std::vector<double> V, W;
+void SphHarm::set_coefficients(const std::vector<double>& Cn, const std::vector<double>& Sn, double GM) {
+    if ((int)Cn.size() != ncoef(N_) || (int)Sn.size() != ncoef(N_))
+        throw std::invalid_argument("SphHarm::set_coefficients: C and S must have (N+1)(N+2)/2 entries");
+    Cn_ = Cn; Sn_ = Sn;
+    if (GM >= 0.) GM_ = GM;
+    prepare();
+}
+
+void SphHarm::field(const double p[3], double* U, double acc[3]) const {
+    // stack buffers up to degree 14 (no allocation per call); thread_local ones beyond
+    constexpr int NSTACK = 120;      // ncoef(M) for M = 14 + 1 = 15: 16 * 15 / 2
+    double Vs[NSTACK], Ws[NSTACK];
+    static thread_local std::vector<double> Vh, Wh;
     int M = N_ + 1, nc = ncoef(M);
-    V.resize(nc); W.resize(nc);
-    vw(M, R_, p, V.data(), W.data());
-    auto I = [](int n, int m) { return n * (n + 1) / 2 + m; };
-    double u = 0., ax = 0., ay = 0., az = 0.;
-    for (int n = 0; n <= N_; n++) {
-        for (int m = 0; m <= n; m++) {
-            double C = C_[I(n, m)], S = S_[I(n, m)];
-            u += C * V[I(n, m)] + S * W[I(n, m)];
-            if (m == 0) {
-                ax -= C * V[I(n+1, 1)];
-                ay -= C * W[I(n+1, 1)];
-            } else {
-                double f = (double)(n - m + 2) * (n - m + 1);
-                ax += 0.5 * ((-C * V[I(n+1, m+1)] - S * W[I(n+1, m+1)]) + f * (C * V[I(n+1, m-1)] + S * W[I(n+1, m-1)]));
-                ay += 0.5 * ((-C * W[I(n+1, m+1)] + S * V[I(n+1, m+1)]) + f * (-C * W[I(n+1, m-1)] + S * V[I(n+1, m-1)]));
-            }
-            az += (n - m + 1) * (-C * V[I(n+1, m)] - S * W[I(n+1, m)]);
-        }
-    }
+    double *V = Vs, *W = Ws;
+    if (nc > NSTACK) { Vh.resize(nc); Wh.resize(nc); V = Vh.data(); W = Wh.data(); }
+    double r2 = p[0]*p[0] + p[1]*p[1] + p[2]*p[2];
+    sh_recur(M, a_.data(), b_.data(), R_ * p[0] / r2, R_ * p[1] / r2, R_ * p[2] / r2, R_ * R_ / r2, R_ / std::sqrt(r2), V, W);
     double k = GM_ / R_;
-    if (U) *U = k * u;
-    if (a) { a[0] = k / R_ * ax; a[1] = k / R_ * ay; a[2] = k / R_ * az; }
+    if (U) {
+        double u = 0.;
+        int n0 = ncoef(N_);
+        for (int i = 0; i < n0; i++) u += Cn_[i] * V[i] + Sn_[i] * W[i];
+        *U = k * u;
+    }
+    if (acc) {
+        double ax = 0., ay = 0., az = 0.;
+        const double *Vp = V, *Wp = W;
+        for (int i = 1; i < nc; i++) {
+            ax += ax_[i] * Vp[i] + bx_[i] * Wp[i];
+            ay += ay_[i] * Vp[i] + by_[i] * Wp[i];
+            az += az_[i] * Vp[i] + bz_[i] * Wp[i];
+        }
+        double kk = k / R_;
+        acc[0] = kk * ax; acc[1] = kk * ay; acc[2] = kk * az;
+    }
+}
+
+static void gauss_legendre01(int p, std::vector<double>& x, std::vector<double>& w) {
+    x.assign(p, 0.); w.assign(p, 0.);
+    for (int i = 0; i < p; i++) {
+        double z = std::cos(M_PI * (i + 0.75) / (p + 0.5)), pp = 1.;
+        for (int it = 0; it < 100; it++) {
+            double p1 = 1., p2 = 0.;
+            for (int j = 0; j < p; j++) { double p3 = p2; p2 = p1; p1 = ((2. * j + 1.) * z * p2 - j * p3) / (j + 1.); }
+            pp = p * (z * p1 - p2) / (z * z - 1.);
+            double dz = p1 / pp; z -= dz;
+            if (std::fabs(dz) < 1e-15) break;
+        }
+        x[i] = 0.5 * (1. - z); w[i] = 1. / ((1. - z * z) * pp * pp);      // on [0,1]: weights sum to 1
+    }
+}
+
+// Coefficients from volume integrals: C_nm = 1/((2n+1) Vol) int_V (r/R)^n Pbar_nm(sin lat) cos(m lon) dV, and the S analogue.
+// The integrand h is a homogeneous polynomial of degree n, so div(x h) = (n+3) h and int_V h = 1/(n+3) sum_f d_f int_f h dS
+// (d_f the facet's plane distance: constant on the facet). Every facet is integrated with a Gauss rule on the triangle
+// (Duffy map), p points per direction, exact for polynomials of degree 2p-2, so p = (N+3)/2 is exact at any size; for facets
+// small against R the integrand is smooth and p ~ 0.3 N edge/R + 3 is at round-off (coefficient error ~1e-13).
+SphHarm SphHarm::from_mesh(const double* V, const int* F, size_t nf, int N, double R, double GM, int order, int threads) {
+    int nc = ncoef(N);
+    std::vector<double> a, b;
+    sh_ab(N, a, b);
+    int pmax = (N + 3) / 2 + 1;
+    std::vector<std::vector<double>> gx(pmax + 1), gw(pmax + 1);
+    for (int p = 1; p <= pmax; p++) gauss_legendre01(p, gx[p], gw[p]);
+#ifdef _OPENMP
+    if (threads > 0) omp_set_num_threads(threads);
+#endif
+    std::vector<double> Cs(nc, 0.), Ss(nc, 0.);
+    double vol6 = 0.;
+    #pragma omp parallel
+    {
+        std::vector<double> Ca(nc, 0.), Sa(nc, 0.), Hc(nc), Hs(nc);
+        double v6 = 0.;
+        #pragma omp for schedule(dynamic, 16)
+        for (long f = 0; f < (long)nf; f++) {
+            const double *v0 = V + 3 * F[3*f], *v1 = V + 3 * F[3*f+1], *v2 = V + 3 * F[3*f+2];
+            double T = v0[0] * (v1[1]*v2[2] - v1[2]*v2[1]) + v0[1] * (v1[2]*v2[0] - v1[0]*v2[2]) + v0[2] * (v1[0]*v2[1] - v1[1]*v2[0]);
+            v6 += T;
+            double l01 = 0., l12 = 0., l20 = 0.;
+            for (int i = 0; i < 3; i++) { l01 += (v1[i]-v0[i])*(v1[i]-v0[i]); l12 += (v2[i]-v1[i])*(v2[i]-v1[i]); l20 += (v0[i]-v2[i])*(v0[i]-v2[i]); }
+            double e = std::sqrt(std::max(l01, std::max(l12, l20)));
+            int p = order > 0 ? order : (int)std::ceil(0.3 * N * e / R) + 3;
+            p = std::max(1, std::min(p, pmax));
+            const std::vector<double>& xs = gx[p]; const std::vector<double>& ws = gw[p];
+            for (int iu = 0; iu < p; iu++) for (int iv = 0; iv < p; iv++) {
+                double u = xs[iu], t = xs[iv], wq = ws[iu] * ws[iv] * u;      // weights of the reference triangle sum to 1/2
+                double pt[3];
+                for (int i = 0; i < 3; i++) pt[i] = (v0[i] + u * ((v1[i] - v0[i]) + t * (v2[i] - v1[i]))) / R;
+                double rho = pt[0]*pt[0] + pt[1]*pt[1] + pt[2]*pt[2];
+                sh_recur(N, a.data(), b.data(), pt[0], pt[1], pt[2], rho, 1., Hc.data(), Hs.data());
+                double s = T * wq;
+                for (int i = 0; i < nc; i++) { Ca[i] += s * Hc[i]; Sa[i] += s * Hs[i]; }
+            }
+        }
+        #pragma omp critical
+        { for (int i = 0; i < nc; i++) { Cs[i] += Ca[i]; Ss[i] += Sa[i]; } vol6 += v6; }
+    }
+    double vol = vol6 / 6.;
+    for (int n = 0; n <= N; n++)
+        for (int m = 0; m <= n; m++) {
+            double s = 1. / ((2. * n + 1.) * (n + 3.) * vol);
+            Cs[shI(n, m)] *= s; Ss[shI(n, m)] *= s;
+        }
+    return SphHarm(N, R, GM, Cs, Ss, true);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -887,8 +1035,9 @@ void ForceModel::pose(int k, double t, double pos[3], double vel[3], double R[9]
 
 bool ForceModel::inside(int k, double t, const double r[3], double om) const {
     const HermiteTable* tb = k == 0 ? binA_ : binB_;
-    if (!enabled(k) || !body(k) || !tb) return false;
+    if (!enabled(k) || !has(k) || !tb) return false;
     if (!mesh_inside(k)) return om > 2. * M_PI;
+    if (!collision(k)) return false;
     double pos[3], R[9];
     tb->eval(t, pos, nullptr, R);
     double d[3] = {r[0]-pos[0], r[1]-pos[1], r[2]-pos[2]}, pb[3];
@@ -914,8 +1063,8 @@ double ForceModel::tmax() const {
 // The gravity of body k inside the exterior switch radius: the table where it has a usable cell, else the polyhedron.
 void ForceModel::inner(int k, const double pb[3], double ab[3], double* om) const {
     if (tables_on_ && T_[k]) {
-        if (T_[k]->field(pb, nullptr, ab)) { cn_[0]++; *om = 0.; return; }
-        cn_[T_[k]->in_box(pb) ? 1 : 2]++;
+        if (T_[k]->field(pb, nullptr, ab)) { cn_[0].fetch_add(1, std::memory_order_relaxed); *om = 0.; return; }
+        cn_[T_[k]->in_box(pb) ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
     }
     body(k)->field(pb, nullptr, ab, om);
 }
@@ -927,18 +1076,25 @@ void ForceModel::accel(double t, const double r[3], double cram, double a[3],
     double Rb[2][9], rb[2][3];
     bool have[2] = {false, false};
     for (int k = 0; k < 2; k++) {
-        const Polyhedron* P = body(k);
         const HermiteTable* tb = k == 0 ? binA_ : binB_;
-        if (!enabled(k) || !P || !tb) continue;
+        if (!enabled(k) || !has(k) || !tb) continue;
         tb->eval(t, rb[k], nullptr, Rb[k]);
         have[k] = true;
         double d[3] = {r[0]-rb[k][0], r[1]-rb[k][1], r[2]-rb[k][2]};
         double pb[3]; matTvec(Rb[k], d, pb);
         double ab[3];
+        if (sh_[k]) {
+            // singular at pb = 0 (NaN): a particle that reaches the origin is rejected by the step controller and ends FAILED
+            sh_[k]->field(pb, nullptr, ab);
+            double an[3]; matvec(Rb[k], ab, an);
+            a[0] += an[0]; a[1] += an[1]; a[2] += an[2];
+            continue;
+        }
         double rr = ext_[k] ? norm3(pb) : 0.;
-        if (ext_[k] && rr >= rout_[k]) { ext_[k]->field(pb, nullptr, ab); om[k] = 0.; }
+        if (ext_[k] && rr >= rout_[k]) { ext_[k]->field(pb, nullptr, ab); om[k] = 0.; ec_[1].fetch_add(1, std::memory_order_relaxed); }
         else {
             inner(k, pb, ab, &om[k]);
+            if (ext_[k]) ec_[rr > rin_[k] ? 2 : 0].fetch_add(1, std::memory_order_relaxed);
             if (ext_[k] && rr > rin_[k]) {
                 double x = (rr - rin_[k]) / (rout_[k] - rin_[k]);
                 double w = x * x * x * (x * (6. * x - 15.) + 10.);     // smootherstep: C2 at both ends
@@ -965,9 +1121,8 @@ void ForceModel::accel(double t, const double r[3], double cram, double a[3],
             double u[3] = {-d[0]/dn, -d[1]/dn, -d[2]/dn};        // toward the Sun
             if (cfg_.eclipse) {
                 for (int k = 0; k < 2 && !shad; k++) {
-                    const Polyhedron* P = body(k);
                     const HermiteTable* tb = k == 0 ? binA_ : binB_;
-                    if (!P || !tb) continue;       // the shadow is cast by the collision mesh
+                    if (!has(k) || !tb || !collision(k)) continue;       // the shadow is cast by the collision mesh
                     if (!have[k]) { tb->eval(t, rb[k], nullptr, Rb[k]); have[k] = true; }
                     double dd[3] = {r[0]-rb[k][0], r[1]-rb[k][1], r[2]-rb[k][2]};
                     double pb[3], ub[3]; matTvec(Rb[k], dd, pb); matTvec(Rb[k], u, ub);
@@ -1151,9 +1306,8 @@ void integrate_one(const ForceModel& fm, double t0, const double* y0, double t1,
         int fate = ALIVE; double tf = tn; double site[3] = {0., 0., 0.};
         // impacts
         for (int b = 0; b < 2 && fate == ALIVE; b++) {
-            const Polyhedron* P = fm.body(b);
-            if (!fm.enabled(b) || !P) continue;
             const CollisionMesh* M = fm.collision(b);
+            if (!fm.enabled(b) || !fm.has(b) || !M) continue;
             double pb0[3], vb0[3], pb1[3], vb1[3], R[9];
             fm.pose(b, t, pb0, vb0, R);
             fm.pose(b, tn, pb1, vb1, R);

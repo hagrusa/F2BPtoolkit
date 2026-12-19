@@ -140,16 +140,34 @@ static void bind_particles(py::module_& m) {
     bind_queries(poly);
 
     py::class_<SphHarm>(m, "SphHarm",
-        "Exterior spherical-harmonic gravity, unnormalised coefficients (Montenbruck & Gill 2000): "
-        "U = GM/R sum (C_nm V_nm + S_nm W_nm), C and S indexed n(n+1)/2+m.")
-        .def(py::init([](int N, double R, double GM, darr C, darr S) {
-            return SphHarm(N, R, GM, tovec(C), tovec(S));
-        }), py::arg("degree"), py::arg("R"), py::arg("GM"), py::arg("C"), py::arg("S"))
+        "Exterior spherical-harmonic gravity, U = GM/R sum (R/r)^(n+1) P_nm (C_nm cos m lon + S_nm sin m lon), C and S indexed n(n+1)/2+m: "
+        "fully normalised coefficients (normalized=True) or unnormalised (Montenbruck & Gill 2000).")
+        .def(py::init([](int N, double R, double GM, darr C, darr S, bool normalized) {
+            if (!(R > 0.)) throw py::value_error("R must be > 0");
+            return SphHarm(N, R, GM, tovec(C), tovec(S), normalized);
+        }), py::arg("degree"), py::arg("R"), py::arg("GM"), py::arg("C"), py::arg("S"), py::arg("normalized") = false)
+        .def_static("from_mesh", [](darr V, iarr F, int N, double R, double GM, int order, int threads) {
+            need_cols(V, 3, "vertices");
+            if (F.ndim() != 2 || F.shape(1) != 3) throw std::invalid_argument("facets must be (nf, 3)");
+            if (N < 0) throw py::value_error("degree must be >= 0");
+            if (!(R > 0.)) throw py::value_error("R must be > 0");
+            auto Vv = tovec(V); auto Fv = tovec_i(F);
+            for (int idx : Fv) if (idx < 0 || idx >= V.shape(0)) throw py::value_error("facet index out of range of the vertices");
+            py::gil_scoped_release rel;
+            return SphHarm::from_mesh(Vv.data(), Fv.data(), (size_t)F.shape(0), N, R, GM, order, threads);
+        }, py::arg("vertices"), py::arg("facets"), py::arg("degree"), py::arg("R"), py::arg("GM"), py::arg("order") = 0, py::arg("threads") = 0,
+           "Normalised coefficients of the uniform-density polyhedron from its volume integrals (exact to the quadrature order; order 0: automatic)")
         .def_property_readonly("degree", &SphHarm::degree)
         .def_property_readonly("R", &SphHarm::R)
         .def_property_readonly("GM", &SphHarm::GM)
-        .def_property_readonly("C", [](const SphHarm& H) { return py::array_t<double>(H.C().size(), H.C().data()); })
-        .def_property_readonly("S", [](const SphHarm& H) { return py::array_t<double>(H.S().size(), H.S().data()); })
+        .def_property_readonly("C", [](const SphHarm& H) { auto c = H.C(); return py::array_t<double>(c.size(), c.data()); })
+        .def_property_readonly("S", [](const SphHarm& H) { auto c = H.S(); return py::array_t<double>(c.size(), c.data()); })
+        .def_property_readonly("Cn", [](const SphHarm& H) { return py::array_t<double>(H.Cn().size(), H.Cn().data()); })
+        .def_property_readonly("Sn", [](const SphHarm& H) { return py::array_t<double>(H.Sn().size(), H.Sn().data()); })
+        .def("set_coefficients", [](SphHarm& H, darr Cn, darr Sn, double GM) {
+            H.set_coefficients(tovec(Cn), tovec(Sn), GM);
+        }, py::arg("Cn"), py::arg("Sn"), py::arg("GM") = -1.,
+           "Replace the normalised coefficients (and the GM if >= 0) in place, same degree and radius; cheap, for fitting")
         .def("field", [](const SphHarm& H, darr pts) {
             need_cols(pts, 3, "points");
             ssize_t n = pts.shape(0);
@@ -157,13 +175,20 @@ static void bind_particles(py::module_& m) {
             for (ssize_t i = 0; i < n; i++) H.field(pts.data() + 3*i, U.mutable_data() + i, A.mutable_data() + 3*i);
             return py::make_tuple(U, A);
         }, py::arg("points"))
+        .def("accel", [](const SphHarm& H, darr pts) {
+            need_cols(pts, 3, "points");
+            ssize_t n = pts.shape(0);
+            darr A({n, (ssize_t)3});
+            for (ssize_t i = 0; i < n; i++) H.field(pts.data() + 3*i, nullptr, A.mutable_data() + 3*i);
+            return A;
+        }, py::arg("points"), "acceleration only (no potential)")
         .def_static("basis", [](int N, double R, darr pts) {
             need_cols(pts, 3, "points");
             ssize_t n = pts.shape(0), nc = SphHarm::ncoef(N);
             darr B({n, 2 * nc});
             for (ssize_t i = 0; i < n; i++) SphHarm::basis(N, R, pts.data() + 3*i, B.mutable_data() + 2*nc*i);
             return B;
-        }, py::arg("degree"), py::arg("R"), py::arg("points"), "(n, 2*ncoef): [V_nm..., W_nm...] at each point");
+        }, py::arg("degree"), py::arg("R"), py::arg("points"), "(n, 2*ncoef): the normalised basis [V_nm..., W_nm...] at each point (fit normalised coefficients)");
 
     py::class_<HermiteTable>(m, "HermiteTable",
         "Tabulated trajectory: cubic Hermite in position/velocity; optional attitude as quaternions "
@@ -245,6 +270,13 @@ static void bind_particles(py::module_& m) {
              py::arg("r_out"), py::keep_alive<1, 3>(),
              "Body 0/1's gravity: polyhedron inside r_in, the expansion outside r_out (km from its centre), "
              "C2 blend between; expansion=None for the exact polyhedron everywhere")
+        .def("set_sh", [](ForceModel& fm, int body, const SphHarm* sh) {
+            if (body < 0 || body > 1) throw std::invalid_argument("body must be 0 or 1");
+            if (sh && std::fabs(sh->Cn()[0] - 1.) > 1e-9) throw py::value_error("SphHarm C_00 must be 1 (the field is GM/R times the series)");
+            fm.set_sh(body, sh);
+        }, py::arg("body"), py::arg("sh"), py::keep_alive<1, 3>(),
+        "Body 0/1's gravity is this SphHarm at all radii (no polyhedron needed: pass None for it in the constructor); "
+        "SphHarm.set_coefficients changes it between flights")
         .def("set_collision", [](ForceModel& fm, int body, const CollisionMesh* m) {
             if (body < 0 || body > 1) throw std::invalid_argument("body must be 0 or 1");
             fm.set_collision(body, m);
@@ -264,6 +296,8 @@ static void bind_particles(py::module_& m) {
         .def("counts", [](const ForceModel& fm) { long c[3]; fm.counts(c); return py::make_tuple(c[0], c[1], c[2]); },
              "(table, unused cell inside the box, outside the box): gravity evaluations of bodies with a table")
         .def("reset_counts", &ForceModel::reset_counts)
+        .def("ext_counts", [](const ForceModel& M) { long c[3]; M.ext_counts(c); return py::make_tuple(c[0], c[1], c[2]); },
+             "(polyhedron only, expansion only, blend) evaluations of the exterior switch since reset_counts (both bodies)")
         .def("use_tables", &ForceModel::use_tables, py::arg("on"), "False: ignore the tables (exact polyhedron), for checking")
         .def_property_readonly("tmin", &ForceModel::tmin)
         .def_property_readonly("tmax", &ForceModel::tmax)

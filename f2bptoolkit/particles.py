@@ -13,10 +13,12 @@ the C++ core (:func:`integrate_particles`).  Forces on a particle:
   (``P_1au`` = 1361 W m^-2 / c), switched off when the ray from the particle to the
   Sun's centre hits either body (a point Sun: umbra only, no penumbra).
 
-Gravity always comes from the polyhedra (or, near a body, from its precomputed
+Gravity comes from the polyhedra (or, near a body, from its precomputed
 :class:`GravityTable`, see :func:`tabulate`: a constant-time interpolation of the same field); impacts, launch sites, the starts-inside check and
 the eclipses use each body's collision mesh, which is its gravity mesh unless a (typically
 finer) one is given with ``ParticleField(..., collision=...)``.
+With ``gravity="sh"`` a body's gravity is instead a pure spherical-harmonic field (see :func:`sh_field`), singular at
+the body's centre: a particle that reaches the origin ends FAILED.
 
 Fates: the trajectory between accepted steps is swept against both collision meshes in their
 body frames (sub-chords of the cubic Hermite interpolant, ``sub_dt`` long), so impacts
@@ -100,57 +102,118 @@ def fibonacci_sphere(n):
     return np.stack([r * np.cos(phi), r * np.sin(phi), z], 1)
 
 
-def fit_exterior(poly, r_fit, degree, npts=None, check_radii=None):
-    """Fit an exterior spherical-harmonic expansion (``_core.SphHarm``, reference radius
-    ``r_fit``) to a polyhedron's exact potential on the sphere of radius ``r_fit`` (km, must
-    enclose the body).  Outside that sphere the expansion's error is bounded by its error on
-    it (the error is harmonic and vanishes at infinity); returns ``(expansion, report)`` with
-    the relative potential and acceleration errors on the sphere and at ``check_radii``."""
+def _check_exterior(poly, sh, radii, ntest=2000, seed=0):
+    """Relative potential and acceleration errors of ``sh`` against the polyhedron on spheres of the given
+    radii (random orientations of a Fibonacci sphere, plus the equatorial circle, where a body's
+    extremes usually are)."""
+    rng = np.random.default_rng(seed)
+    th = np.linspace(0, 2 * np.pi, 360, endpoint=False)
+    eq = np.c_[np.cos(th), np.sin(th), 0 * th]
+    rep = {}
+    for r in radii:
+        Q = r * np.vstack([fibonacci_sphere(ntest) @ _random_rotation(rng), eq])
+        Ue, Ae, _ = poly.field(Q)
+        Us, As = sh.field(Q)
+        e = np.linalg.norm(As - Ae, axis=1) / np.linalg.norm(Ae, axis=1)
+        rep[f"r={r:g}"] = {"U_rel_max": float(np.abs(Us / Ue - 1).max()), "acc_rel_max": float(e.max()),
+                           "acc_rel_median": float(np.median(e))}
+    return rep
+
+
+def fit_exterior(poly, r_fit, degree, npts=None, check_radii=None, method="mesh", order=0, threads=0):
+    """Exterior spherical-harmonic expansion (``_core.SphHarm``, reference radius ``r_fit``) of a polyhedron's
+    potential, valid outside its bounding sphere.  ``method="mesh"`` (default): the normalised Stokes
+    coefficients of the uniform-density polyhedron from its volume integrals (divergence theorem and Gauss
+    quadrature on every facet): exact up to the truncation at ``degree``, cost ~ facets * degree^3, no
+    sampling and no ill-conditioning, so degrees of several hundred are fine; ``r_fit`` then only scales the
+    coefficients (any radius above ``rmax``; ``order``: Gauss points per facet direction, 0 = automatic).
+    ``method="lsq"``: least squares to the exact potential on ``npts`` (default 3 (N+1)^2) points of the sphere
+    of radius ``r_fit`` (cost ~ points * facets; ill-conditioned beyond degree ~60).  Outside ``r_fit`` the
+    truncation error is bounded by its value on that sphere (it is harmonic and vanishes at infinity).
+    Returns ``(expansion, report)`` with the relative potential and acceleration errors at ``r_fit`` and
+    ``check_radii`` (against the polyhedron)."""
     if r_fit <= poly.rmax:
         raise ValueError(f"r_fit {r_fit} must exceed the body's bounding radius {poly.rmax}")
     N = int(degree)
-    nc = (N + 1) * (N + 2) // 2
-    npts = npts or 3 * (N + 1) ** 2
-    P = r_fit * fibonacci_sphere(npts)
-    U, A, _ = poly.field(P)
-    B = _core.SphHarm.basis(N, r_fit, P)                 # [V..., W...]
-    m_of = np.concatenate([[m for n in range(N + 1) for m in range(n + 1)]] * 2)
-    keep = np.ones(2 * nc, bool)
-    keep[nc:][m_of[nc:] == 0] = False                    # W_n0 == 0
-    Bk = B[:, keep]
-    sc = np.linalg.norm(Bk, axis=0)
-    y = U * r_fit / poly.GM
-    x, *_ = np.linalg.lstsq(Bk / sc, y, rcond=None)
-    coef = np.zeros(2 * nc)
-    coef[keep] = x / sc
-    sh = _core.SphHarm(N, r_fit, poly.GM, coef[:nc].copy(), coef[nc:].copy())
-    rep = {"degree": N, "r_fit_km": r_fit, "rmax_km": poly.rmax, "n_fit_points": npts}
-    rng = np.random.default_rng(0)
-    for r in [r_fit] + list(check_radii or []):
-        Q = r * fibonacci_sphere(2000) @ _random_rotation(rng)
-        Ue, Ae, _ = poly.field(Q)
-        Us, As = sh.field(Q)
-        rep[f"r={r:g}"] = {"U_rel_max": float(np.abs(Us / Ue - 1).max()),
-                           "acc_rel_max": float((np.linalg.norm(As - Ae, axis=1) / np.linalg.norm(Ae, axis=1)).max()),
-                           "acc_rel_median": float(np.median(np.linalg.norm(As - Ae, axis=1) / np.linalg.norm(Ae, axis=1)))}
+    if method == "mesh":
+        sh = _core.SphHarm.from_mesh(np.ascontiguousarray(poly.vertices), np.ascontiguousarray(poly.facets),
+                                     N, float(r_fit), poly.GM, int(order), int(threads))
+        npts = 0
+    elif method == "lsq":
+        nc = (N + 1) * (N + 2) // 2
+        npts = npts or 3 * (N + 1) ** 2
+        P = r_fit * fibonacci_sphere(npts)
+        U, A, _ = poly.field(P)
+        B = _core.SphHarm.basis(N, r_fit, P)                 # [V..., W...]
+        m_of = np.concatenate([[m for n in range(N + 1) for m in range(n + 1)]] * 2)
+        keep = np.ones(2 * nc, bool)
+        keep[nc:][m_of[nc:] == 0] = False                    # W_n0 == 0
+        Bk = B[:, keep]
+        sc = np.linalg.norm(Bk, axis=0)
+        y = U * r_fit / poly.GM
+        x, *_ = np.linalg.lstsq(Bk / sc, y, rcond=None)
+        coef = np.zeros(2 * nc)
+        coef[keep] = x / sc
+        sh = _core.SphHarm(N, r_fit, poly.GM, coef[:nc].copy(), coef[nc:].copy(), True)
+    else:
+        raise ValueError("method must be 'mesh' or 'lsq'")
+    rep = {"degree": N, "method": method, "r_fit_km": r_fit, "rmax_km": poly.rmax, "n_fit_points": npts}
+    rep.update(_check_exterior(poly, sh, [r_fit] + list(check_radii or []), ntest=1000))
     return sh, rep
 
 
-def exterior_auto(poly, k=2.0, tol=1e-8, degrees=(10, 15, 20, 25, 30, 35, 40, 50, 60), blend=0.04):
-    """The exterior expansion of ``poly`` used by default for test particles: fitted on the sphere
-    r_in = k * rmax, the lowest degree in ``degrees`` whose acceleration error on that sphere
-    (independent test points) is <= ``tol`` relative to the polyhedron; blended with the
-    polyhedron over [r_in, r_out = (1 + blend) r_in].  Returns ``(sh, r_in, r_out, report)``."""
+def truncate(sh, degree):
+    """The expansion ``sh`` cut at a lower degree (the coefficients are indexed n(n+1)/2 + m)."""
+    n = int(degree)
+    if n > sh.degree:
+        raise ValueError("cannot raise the degree")
+    nc = (n + 1) * (n + 2) // 2
+    return _core.SphHarm(n, sh.R, sh.GM, sh.Cn[:nc].copy(), sh.Sn[:nc].copy(), True)
+
+
+def exterior_auto(poly, k=2.0, tol=1e-8, degrees=(10, 400), blend=0.04):
+    """The exterior expansion of ``poly`` used by default for test particles: the volume-integral expansion
+    (:func:`fit_exterior`) of the lowest degree whose acceleration error on the sphere r_in = k * rmax
+    (independent test points, the equator included) is <= ``tol`` relative to the polyhedron (outside the sphere
+    the error is smaller); blended with the polyhedron over [r_in, r_out = (1 + blend) r_in].
+    ``degrees`` = (first degree tried, highest allowed).  The coefficients are computed at a degree, tested at it
+    and at every lower degree (truncating: cheap), and if none meets ``tol`` the degree is raised by the
+    geometric extrapolation of the error's decay, so the cost is about that of the final fit (~facets * degree^3;
+    seconds at degree 100 with 15k facets, 1 thread).  The error falls like (rmax / r_in)^degree, i.e. degree
+    ~ ln(1 / tol) / ln(k) at best.  Returns ``(sh, r_in, r_out, report)``; ``met_tol`` False means even the highest
+    degree misses ``tol`` (the best is returned)."""
     r_in = k * poly.rmax
+    N, Nmax = int(degrees[0]), int(degrees[-1])
+    rng = np.random.default_rng(0)
+    th = np.linspace(0, 2 * np.pi, 360, endpoint=False)
+    Q = r_in * np.vstack([fibonacci_sphere(1500) @ _random_rotation(rng), np.c_[np.cos(th), np.sin(th), 0 * th]])
+    Ae = poly.field(Q)[1]
+    ae = np.linalg.norm(Ae, axis=1)
+    err = lambda sh: float((np.linalg.norm(sh.field(Q)[1] - Ae, axis=1) / ae).max())
+    V, F = np.ascontiguousarray(poly.vertices), np.ascontiguousarray(poly.facets)
     best = None
-    for N in degrees:
-        sh, rep = fit_exterior(poly, r_in, N, check_radii=[r_in * (1 + blend), 2 * r_in, 5 * r_in, 20 * r_in])
-        best = (sh, rep)
-        if rep[f"r={r_in:g}"]["acc_rel_max"] <= tol:
+    while True:
+        sh = _core.SphHarm.from_mesh(V, F, N, float(r_in), poly.GM)
+        eN = err(sh)
+        if eN <= tol:
+            lo, hi = 2, N                       # the lowest degree meeting tol, by bisection (errors fall with the degree)
+            while hi - lo > max(1, N // 50):
+                mid = (lo + hi) // 2
+                lo, hi = (lo, mid) if err(truncate(sh, mid)) <= tol else (mid, hi)
+            best = (sh if hi == N else truncate(sh, hi), err(sh if hi == N else truncate(sh, hi)), hi)
             break
-    sh, rep = best
-    rep.update(k=k, r_in_km=r_in, r_out_km=(1 + blend) * r_in, tol=tol,
-               met_tol=bool(rep[f"r={r_in:g}"]["acc_rel_max"] <= tol))
+        best = (sh, eN, N)
+        if N >= Nmax:
+            break
+        # raise the degree: extrapolate the error's geometric decay over the upper half (plateaus happen: grow by 1.5 then)
+        h = N // 2
+        slope = np.log(max(eN, 1e-300) / max(err(truncate(sh, h)), 1e-300)) / (N - h)
+        Nn = N + 1.1 * np.log(tol / eN) / slope + 3 if slope < -1e-3 else 1.5 * N
+        N = int(min(Nmax, max(np.ceil(1.15 * N), min(np.ceil(Nn), 2 * N))))
+    sh, e, N = best
+    rep = {"degree": N, "method": "mesh", "r_fit_km": r_in, "rmax_km": poly.rmax}
+    rep.update(_check_exterior(poly, sh, [r_in, r_in * (1 + blend), 2 * r_in, 5 * r_in, 20 * r_in], ntest=1000))
+    rep.update(k=k, r_in_km=r_in, r_out_km=(1 + blend) * r_in, tol=tol, met_tol=bool(e <= tol))
     return sh, r_in, (1 + blend) * r_in, rep
 
 
@@ -458,6 +521,29 @@ def integ_config(**kw):
     return c
 
 
+def sh_field(degree, R, GM, C=None, S=None):
+    """A pure spherical-harmonic field (``_core.SphHarm``) for ``ParticleField(gravity="sh", sh={0: ...})``:
+    ``degree`` N, reference radius ``R`` (km), ``GM`` (km^3/s^2) and fully normalised coefficients ``C`` / ``S``,
+    each a dict {(n, m): value} or an array of (N+1)(N+2)/2 entries (index n(n+1)/2+m).  C_00 = 1; anything not
+    given is 0 (degree 1 = a centre-of-mass offset, 0 by default), so ``sh_field(0, R, GM)`` is a point mass.  The field is singular at the origin (a particle reaching it ends FAILED)."""
+    nc = (degree + 1) * (degree + 2) // 2
+    out = []
+    for X, one in ((C, 1.0), (S, 0.0)):
+        a = np.zeros(nc)
+        if X is not None and not isinstance(X, dict):
+            a = np.array(X, float)
+            if a.shape != (nc,):
+                raise ValueError(f"need {nc} coefficients for degree {degree}")
+        for (n, m), v in (X.items() if isinstance(X, dict) else ()):
+            if not (0 <= m <= n <= degree):
+                raise ValueError(f"no coefficient ({n}, {m}) at degree {degree}")
+            a[n * (n + 1) // 2 + m] = v
+        if one:
+            a[0] = 1.0
+        out.append(a)
+    return _core.SphHarm(degree, float(R), float(GM), out[0], out[1], True)
+
+
 class ParticleField:
     """The force field of a tabulated binary (+ Sun) for test particles.
 
@@ -494,7 +580,7 @@ class ParticleField:
 
     def __init__(self, binary, primary, secondary, sun=None, force=None, gravity="hybrid", exterior=None,
                  k=2.0, tol=1e-8, blend=0.04, collision=None, table=None, table_mesh_check=True,
-                 fast_field=False):
+                 fast_field=False, sh=None):
         """``gravity``: "hybrid" (default) — each body's exact polyhedron inside the switch radius
         r_in = k * rmax of its centre (rmax: the body's bounding radius), an exterior
         spherical-harmonic expansion fitted to the same polyhedron (error <= tol on the switch
@@ -514,14 +600,25 @@ class ParticleField:
         self.t_ref = float(binary.et[0])
         self._A, self._B = binary.tables(self.t_ref)
         self._S = sun.table(self.t_ref) if sun is not None else None
+        self.sh = dict(sh or {})
+        if gravity == "sh":
+            if not self.sh or set(self.sh) - {0, 1}:
+                raise ValueError("gravity='sh' needs sh={0 and / or 1: SphHarm}")
+            for b in self.sh:
+                if (primary, secondary)[b] is not None:
+                    raise ValueError(f"body {b} has an SH field: pass None for its polyhedron")
+        elif self.sh:
+            raise ValueError("sh is for gravity='sh'")
         self.model = _core.ForceModel(primary, secondary, self._A, self._B, self._S, self.force)
+        for b, H in self.sh.items():
+            self.model.set_sh(b, H)
         self.collision = {}
         for b, M in dict(collision or {}).items():
             if b not in (0, 1):
                 raise ValueError("collision keys must be 0 (primary) and 1 (secondary)")
             if M is None:
                 continue
-            if (primary, secondary)[b] is None:
+            if (primary, secondary)[b] is None and b not in self.sh:
                 raise ValueError(f"collision mesh given for body {b}, which has no gravity mesh")
             self.model.set_collision(b, M)
             self.collision[b] = M
@@ -536,8 +633,8 @@ class ParticleField:
             T.check((primary, secondary)[b], table_mesh_check)
             self.model.set_table(b, T.core)
             self.table[b] = T
-        if gravity not in ("hybrid", "exact"):
-            raise ValueError("gravity must be 'hybrid' or 'exact'")
+        if gravity not in ("hybrid", "exact", "sh"):
+            raise ValueError("gravity must be 'hybrid', 'exact' or 'sh'")
         self.gravity = gravity
         self.exterior, self.gravity_report = {}, {"mode": gravity}
         if gravity == "hybrid":
@@ -560,6 +657,16 @@ class ParticleField:
                 if r_in < sh.R * (1 - 1e-12):
                     raise ValueError("r_in must be >= the expansion's reference (fit) radius")
                 self.model.set_exterior(int(b), sh, float(r_in), float(r_out))
+
+    def set_sh(self, body, Cn=None, Sn=None, GM=None):
+        """Change body's SH coefficients (normalised, (N+1)(N+2)/2 each, index n(n+1)/2+m; None keeps) and / or GM
+        in place, between flights: cheap, nothing else is rebuilt.  C_00 must stay 1 (ValueError otherwise)."""
+        H = self.sh[body]
+        Cn = H.Cn if Cn is None else np.ascontiguousarray(Cn, float)
+        if Cn.size and abs(Cn[0] - 1.0) > 1e-9:
+            raise ValueError("C_00 must be 1")
+        Sn = H.Sn if Sn is None else np.ascontiguousarray(Sn, float)
+        H.set_coefficients(Cn, Sn, -1.0 if GM is None else float(GM))
 
     def accel(self, et, r, cr_am=0.0, exact=False):
         """Acceleration (km/s^2) at inertial points r (n,3); also the solid-angle sums (of the

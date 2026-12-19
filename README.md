@@ -396,20 +396,49 @@ out = field.integrate_span(et0, state0, et_start, et_end, cr_am=cram,
 
 Evaluating a detailed polyhedron is expensive, and far from a body you don't need it. So by
 default (`gravity="hybrid"`) each body uses its exact polyhedron out to a switch radius, and a
-spherical-harmonic expansion fitted to that polyhedron beyond it, with a smooth blend in between.
+spherical-harmonic expansion of the same polyhedron beyond it, with a smooth blend in between.
 
 - The switch radius is `k` times the body's bounding radius (`k=2.0` by default).
 - The blend covers a shell `blend` times that radius wide (`blend=0.04` by default).
 - The expansion's degree is the lowest one that matches the polyhedron to within `tol`
-  (1e-8 by default) on the switch sphere.
+  (1e-8 by default, relative acceleration) on the switch sphere, and so, by the maximum principle,
+  outside it.
 
 `k` and `blend` can be given once for both bodies or separately for each, e.g.
 `ParticleField(binary, PA, PB, sun, k={0: 3.0, 1: 2.0})`. A bigger `k` keeps the exact polyhedron
 further out, which is slower. `field.gravity_report` tells you what was fitted for each body, and
 you can pass fits you made earlier with `exterior=`.
 
-If you want the exact polyhedron everywhere, use `gravity="exact"`. For a ~50k-facet mesh that
-costs about 14 CPU-seconds per particle per simulated day, against about 0.7 for the hybrid.
+The coefficients are computed exactly from the polyhedron's volume integrals (`SphHarm.from_mesh`: the
+divergence theorem and a Gauss rule on every facet, no sampling), in normalised, scaled form, so
+degrees of several hundred are stable and `k` can go close to 1. The error outside the sphere falls
+like `(rmax / r)^degree`, but the body's facets add a hump near degree `pi * R / facet size`, so
+close to the bounding sphere the degree needed is much higher than for a smooth body:
+
+| degree needed, 15k-facet body | r = 1.05 rmax | 1.1 | 1.2 | 1.5 |
+|---|---|---|---|---|
+| 1e-6, bumpy body with an equatorial bulge | 45 | 36 | 28 | 20 |
+| 1e-8, same | 177 | 60 | 39 | 30 |
+| 1e-6 / 1e-8, same with a sharp equatorial ridge (about) | 140 / 200 | 80 / 120 | 40 / 60 | 20 / 40 |
+
+(Maximum over all directions, the equator included, where the body reaches `rmax`. At 1.02 rmax even
+degree 250 gives only 1e-6 on the bulge body.) The fit costs about `facets * degree^3`: 15k facets, one
+thread: 3 s at degree 40, 45 s at 177; 59k: 18 s at 44; 233k: 73 s at 44. An evaluation costs about
+`degree^2 / 2` terms: 4 us at degree 45, 22 us at 100, 73 us at 177, against 0.2 / 0.8 / 3.8 ms for a
+15k / 59k / 233k-facet polyhedron.
+
+What a flight gains is bounded by the share of its field evaluations that lie outside the switch sphere.
+For particles hopping around a 0.4 km body spun at 0.995 of its critical rate (RK8(7), `safe_step`,
+`fast_field`) that share is 10 % at k = 2, 15 % at 1.5, 22 % at 1.2, 28 % at 1.1 and 33 % at 1.05
+(crude tolerances; 10-40 % in the fine ones), so the whole flight is 1.1x, 1.2x, 1.3x and 1.4-1.5x faster at
+those k, at 15k, 59k and 233k facets alike, with trajectories that differ from the exact ones by less than 1 mm
+(far below the integrator's own error), the same steps and rejections. The blend shell costs both
+evaluations: `blend=0.01` is worth ~4 % over the default 0.04, but 0.002 makes the step control reject more.
+Bodies whose flights stay near the surface (most hop and land) gain little: use the exact polyhedron or the
+gravity table there. `k` near 1.1 with `tol=1e-6` is a good choice for the 6-15 h test-particle flights;
+the polyhedron stays exact inside.
+
+If you want the exact polyhedron everywhere, use `gravity="exact"`.
 
 ### Separate collision mesh
 
@@ -423,7 +452,7 @@ CA_fine = _core.CollisionMesh(V_500k, F_500k)                          # impacts
 field = tp.ParticleField(binary, PA_coarse, PB, sun, collision={0: CA_fine})
 ```
 
-Gravity always comes from the polyhedra. Impacts and launches (their times and body-fixed sites),
+Gravity comes from the polyhedra (or, with `gravity="sh"`, from a spherical-harmonic field, see below). Impacts and launches (their times and body-fixed sites),
 the "starts inside a body" check and the eclipses use the collision mesh, which defaults to the
 gravity mesh. `collision` takes `{0: mesh, 1: mesh}`, each a `CollisionMesh` or a `Polyhedron` (or
 `None`), in the same body frame as the gravity mesh. A `CollisionMesh` has no gravity tables, so
@@ -489,13 +518,29 @@ steps and evaluations of the defaults at no loss of accuracy against the exact p
 about a fifth); `rtol` alone, or looser than this, buys little or costs accuracy. `herm_tol=1e-3` means the
 saved samples interpolate only to about a metre.
 
+### Pure spherical-harmonic gravity (`gravity="sh"`)
+
+A body's field can be a low-degree spherical-harmonic expansion evaluated at every radius, with no
+polyhedron and no Brillouin switch: an effective field whose coefficients you supply (or fit), not an
+approximation of a mesh. Impacts and launches still use a separate `CollisionMesh`.
+
+```python
+sh = tp.sh_field(2, R_km, GM, C={(2, 0): c20, (2, 2): c22}, S={(2, 2): s22})   # fully normalised; degree 1 = 0
+field = tp.ParticleField(binary, None, PB, sun, gravity="sh", sh={0: sh}, collision={0: CA})
+field.set_sh(0, Cn=new_C, Sn=new_S, GM=new_GM)       # between flights: nothing is rebuilt
+```
+
+`sh_field(0, R, GM)` is a point mass; C_00 must be 1 (`set_sh` raises otherwise). The field is singular at the body's centre: a particle that reaches the origin gets a non-finite acceleration and ends FAILED; a body without a `collision` mesh cannot be hit. A body not in `sh` keeps
+its exact polyhedron. Evaluation uses stack buffers (no allocation per call): two short recursions, about
+(N+2)^2/2 terms each.
+
 ### Speed options
 
 Where the time goes: with a polyhedron (or a gravity table next to the surface) essentially all of it is in the
 polyhedron's field, and in that the `log` of every edge and the `atan2` of every facet (13 field evaluations per step of
 the default RK8(7), a few more for rejected steps). Collision checks, pose interpolation and the Python call are well below
-1% of a call that flies a few particles. Three options reduce the cost; all are off by default and the defaults give
-bit-identical results to before.
+1% of a call that flies a few particles. Three options reduce the cost; all are off by default and the defaults are not
+bit-identical to earlier versions: default hybrid runs differ slightly from them (same physics, small numerical differences).
 
 - `ParticleField(..., fast_field=True)` (or `polyhedron.fast = True`): the same sums, evaluated in
   structure-of-arrays blocks that the compiler vectorises, with an inlined `log` / `atan2` good to about 1 ulp. 1.2-1.3x
@@ -542,6 +587,7 @@ integrator land exactly on an output grid.
 - the grid-indexed intersections and inside test agree exactly with testing every facet, on
   convex, bumpy and strongly non-convex (C-shaped) meshes, and a separate collision mesh equal to
   the gravity mesh changes nothing, while a finer one moves the impacts onto its surface;
+- the exterior expansion computed from the polyhedron's volume integrals is exact (mass, normalisation, agreement with the sampled fit, stable at degree 100, error falling with the degree), `exterior_auto` reaches its tolerance down to k = 1.15, and a flight with the hybrid field switched on at that k ends within 1 cm of the exact one;
 - the solar tide, SRP and eclipses match their formulas;
 - integrating backwards retraces the forward path, and launches mirror impacts;
 - the tabulated binary is consistent (barycentre at rest, velocities and angular velocities
